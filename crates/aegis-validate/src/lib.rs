@@ -10,6 +10,7 @@ pub mod file_path;
 pub mod generic;
 pub mod web2;
 pub mod finding;
+pub mod invivo;
 pub mod probe;
 pub mod replay;
 pub mod sqli;

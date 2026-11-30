@@ -581,7 +581,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
     let result = if args.timeout_secs > 0 {
         match tokio::time::timeout(
             std::time::Duration::from_secs(args.timeout_secs),
-            run_engagement(&mut ctx, provider_for),
+            run_engagement(&mut ctx, provider_for.clone()),
         )
         .await
         {
@@ -593,11 +593,74 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
             }
         }
     } else {
-        run_engagement(&mut ctx, provider_for).await?
+        run_engagement(&mut ctx, provider_for.clone()).await?
     };
 
     // --- persist + report ---
     kg.lock().unwrap().save(&artifacts_dir.join("kg.json"))?;
+
+    // T5 in-vivo reachability fuzzing (--deep): the probe still carries
+    // the session state the engagement reached — fuzz the discovered
+    // endpoints FROM that position, closing the reachability gap classic
+    // fuzzers cannot cross. Judged by the semantic oracle, confirmed by
+    // replay; anomalies are candidates for the next engagement wave, not
+    // findings.
+    if args.deep {
+        let endpoints: Vec<(String, Vec<String>)> = {
+            let g = kg.lock().unwrap();
+            g.nodes()
+                .filter(|n| matches!(n.kind, aegis_kg::NodeKind::Endpoint))
+                .filter_map(|n| {
+                    let url = n.data["url"].as_str()?.to_string();
+                    let params: Vec<String> = n.data["params"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|p| {
+                                    p.as_str().map(String::from).or_else(|| {
+                                        p["name"].as_str().map(String::from)
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if params.is_empty() { None } else { Some((url, params)) }
+                })
+                .take(8)
+                .collect()
+        };
+        if !endpoints.is_empty() {
+            let mut inputs = if let Some(p) = provider_for("solver") {
+                let mut v = aegis_core::propose_inputs(p, "web parameter fuzzing: sqli, ssti, xss, lfi, cmdi", 16).await;
+                v.extend(aegis_core::seed_inputs());
+                v
+            } else {
+                aegis_core::seed_inputs()
+            };
+            inputs.extend([
+                "'".into(),
+                "{{7*7}}".into(),
+                "<script>alert(1)</script>".into(),
+                "1 OR 1=1".into(),
+            ]);
+            let mut anomalies = vec![];
+            for (url, params) in &endpoints {
+                for param in params.iter().take(3) {
+                    let found = aegis_validate::invivo::invivo_fuzz(&probe, url, param, &inputs, 12).await;
+                    anomalies.extend(found);
+                }
+            }
+            let confirmed = anomalies.iter().filter(|a| a.confirmed).count();
+            std::fs::write(
+                artifacts_dir.join("invivo_anomalies.json"),
+                serde_json::to_string_pretty(&anomalies)?,
+            )?;
+            println!(
+                "in-vivo fuzz: {} unique anomalies ({} confirmed) across {} endpoints -> invivo_anomalies.json",
+                anomalies.len(), confirmed, endpoints.len()
+            );
+        }
+    }
     let entries: Vec<_> = result
         .verified
         .iter()
