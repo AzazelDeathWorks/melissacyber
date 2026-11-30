@@ -54,15 +54,24 @@ pub fn run_blue(
         if !matches!(verdict, Verdict::Verified { .. }) {
             continue;
         }
-        // 1. Detection rule (deterministic).
+        // 1. Detection rules (deterministic): Sigma for the SIEM,
+        // Suricata for the wire.
         let rule = sigma_for(f);
         let rule_path: PathBuf = det_dir.join(format!("{}.yml", rule.id));
         std::fs::write(&rule_path, &rule.content)?;
+        let suricata = crate::detection::suricata_for(f);
+        std::fs::write(det_dir.join(format!("{}.rule", suricata.id)), &suricata.content)?;
 
-        // 2. Replay: does the rule catch the recorded attack request?
-        let url = f.evidence["url"].as_str().unwrap_or("");
+        // 2. Replay: reconstruct the attack request as it actually went
+        // over the wire — path + param=payload — and confirm the rule
+        // fires on it. A rule that cannot catch its own attack is noise.
+        let url = f.evidence["url"]
+            .as_str()
+            .or_else(|| f.evidence["request"]["url"].as_str())
+            .unwrap_or("");
         let param = f.evidence["param"].as_str().unwrap_or("");
-        let attack_request = format!("{url}?{param}=");
+        let payload = f.evidence["payload"].as_str().unwrap_or("");
+        let attack_request = format!("{url}?{param}={payload}");
         let alert_fired = sigma_matches(&rule, &attack_request);
         report.replays.push(ReplayResult {
             finding_id: f.id,
@@ -70,6 +79,7 @@ pub fn run_blue(
             alert_fired,
         });
         report.detections.push(rule);
+        report.detections.push(suricata);
 
         // 3. Patch advisory (fix guidance; code diffs land with repo targets).
         report.patch_advisories.push(PatchProposal {

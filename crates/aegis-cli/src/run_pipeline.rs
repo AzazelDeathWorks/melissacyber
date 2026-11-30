@@ -32,6 +32,7 @@ pub struct RunArgs {
     pub artifacts_dir: Option<PathBuf>,
     pub samples: usize,
     pub fuzz_cmd: Option<String>,
+    pub patch_cmd: Option<String>,
     pub timeout_secs: u64,
     pub resume: bool,
 }
@@ -518,12 +519,13 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         kill_for_signal.store(true, std::sync::atomic::Ordering::SeqCst);
         tracing::warn!("kill switch engaged — refusing new actions");
     });
+    let validators_shared = Arc::new(validators);
     let mut ctx = EngagementCtx {
         scope: scope.clone(),
         registry: registry.clone(),
         findings_rx,
         spawn_rx,
-        validators: Arc::new(validators),
+        validators: validators_shared.clone(),
         kg: kg.clone(),
         spend: spend.clone(),
         budget: Budget {
@@ -698,7 +700,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
 
     // Blue/purple loop: detections + replay + patch advisories.
     if matches!(mode, Mode::Blue | Mode::Purple) {
-        let rep = aegis_blue::run_blue(&result.verified, &artifacts_dir)?;
+        let mut rep = aegis_blue::run_blue(&result.verified, &artifacts_dir)?;
         println!(
             "blue loop: {} detection rule(s), {} replays ({} alerts fired), {} patch advisories -> {}",
             rep.detections.len(),
@@ -707,6 +709,38 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
             rep.patch_advisories.len(),
             artifacts_dir.join("blue_report.json").display()
         );
+        // T11 patch verification: operator patch applied, then the same
+        // deterministic validators re-run — exploit blocked = fix verified.
+        if let Some(pcmd) = &args.patch_cmd {
+            println!("applying patch command, then re-testing every verified finding");
+            let applied = tokio::process::Command::new("sh")
+                .arg("-c")
+                .arg(pcmd)
+                .output()
+                .await;
+            match applied {
+                Ok(o) if o.status.success() => {
+                    let vers = aegis_blue::verify_patches(&result.verified, &validators_shared).await;
+                    for v in &vers {
+                        if let Some(r) = rep.replays.iter_mut().find(|r| r.finding_id == v.finding_id) {
+                            r.exploit_blocked = v.exploit_blocked;
+                        }
+                    }
+                    let blocked = vers.iter().filter(|v| v.exploit_blocked).count();
+                    std::fs::write(
+                        artifacts_dir.join("patch_verification.json"),
+                        serde_json::to_string_pretty(&vers)?,
+                    )?;
+                    std::fs::write(
+                        artifacts_dir.join("blue_report.json"),
+                        serde_json::to_string_pretty(&rep)?,
+                    )?;
+                    println!("patch verify: {blocked}/{} exploit(s) blocked", vers.len());
+                }
+                Ok(o) => println!("patch command exited {:?} — retest skipped", o.status.code()),
+                Err(e) => println!("patch command failed to run: {e}"),
+            }
+        }
     }
 
     backend.destroy(handle).await.ok();

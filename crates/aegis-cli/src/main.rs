@@ -55,6 +55,10 @@ enum Cmd {
         /// Deep-mode fuzz command template; '@@' is replaced by each input.
         #[arg(long)]
         fuzz_cmd: Option<String>,
+        /// Operator patch command for blue/purple mode: applied before the
+        /// validator re-test that verifies the fix (T11).
+        #[arg(long)]
+        patch_cmd: Option<String>,
         /// Use the scripted mock provider (tests / demos, no API key).
         #[arg(long)]
         mock: bool,
@@ -188,6 +192,7 @@ async fn main() -> anyhow::Result<()> {
             artifacts_dir,
             samples,
             fuzz_cmd,
+            patch_cmd,
             timeout_secs,
             resume,
         } => {
@@ -204,6 +209,7 @@ async fn main() -> anyhow::Result<()> {
                 artifacts_dir,
                 samples,
                 fuzz_cmd,
+                patch_cmd,
                 timeout_secs,
                 resume,
             })

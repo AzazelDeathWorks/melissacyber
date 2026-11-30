@@ -21,3 +21,4 @@ aegis-validate = { path = "../aegis-validate" }
 [dev-dependencies]
 serde_json = { workspace = true }
 uuid = { workspace = true }
+tokio = { workspace = true }
