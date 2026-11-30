@@ -7,8 +7,24 @@ use aegis_validate::validator::Validator;
 use aegis_validate::verdict::Verdict;
 use aegis_validate::{Finding, FindingClass, ProbeClient, Severity, SsrfValidator};
 
+
+/// Environment gate: these are live-lab/integration tests. When the
+/// dependency is absent (CI runner without labs/Chrome) the test skips
+/// instead of failing — a red CI that means "environment", not "code",
+/// trains everyone to ignore CI.
+fn lab_up(port: u16) -> bool {
+    use std::net::TcpStream;
+    use std::time::Duration;
+    let addr = format!("127.0.0.1:{port}").parse().unwrap();
+    TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_ok()
+}
+
 #[tokio::test]
 async fn ssrf_metachar_gated_sink_produces_oob_hit() {
+    if !lab_up(8898) {
+        eprintln!("skip: hard lab not on :8898");
+        return;
+    }
     let store = OobStore::default();
     let addr = run_oob_server("127.0.0.1:0".parse().unwrap(), store.clone())
         .await

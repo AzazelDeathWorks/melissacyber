@@ -8,8 +8,24 @@ use aegis_validate::verdict::Verdict;
 use aegis_validate::web2::IdorValidator;
 use aegis_validate::{Finding, FindingClass, ProbeClient, Severity};
 
+
+/// Environment gate: these are live-lab/integration tests. When the
+/// dependency is absent (CI runner without labs/Chrome) the test skips
+/// instead of failing — a red CI that means "environment", not "code",
+/// trains everyone to ignore CI.
+fn lab_up(port: u16) -> bool {
+    use std::net::TcpStream;
+    use std::time::Duration;
+    let addr = format!("127.0.0.1:{port}").parse().unwrap();
+    TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_ok()
+}
+
 #[tokio::test]
 async fn idor_path_object_id_verifies() {
+    if !lab_up(8897) {
+        eprintln!("skip: gauntlet lab not on :8897");
+        return;
+    }
     let probe = ProbeClient::new(None)
         .unwrap()
         .with_allow(Allowlist::new(&["127.0.0.1".into(), "localhost".into()]));
