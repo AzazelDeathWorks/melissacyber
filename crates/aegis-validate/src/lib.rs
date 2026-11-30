@@ -13,6 +13,7 @@ pub mod finding;
 pub mod probe;
 pub mod replay;
 pub mod sqli;
+pub mod state_diff;
 pub mod ssti;
 pub mod ssrf;
 pub mod verdict;

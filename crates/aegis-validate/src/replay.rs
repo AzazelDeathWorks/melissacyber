@@ -25,7 +25,16 @@ impl Validator for ReplayValidator {
     async fn validate(&self, f: &Finding) -> Verdict {
         match crate::validator::marker_replay(&self.probe, f).await {
             Ok(reproduction) => Verdict::Verified { reproduction },
-            Err(reason) => Verdict::Rejected { reason },
+            Err(reason) => {
+                // Semantic oracle: no marker reproduced, but exploitation
+                // may still have provably changed the system's state.
+                match crate::validator::semantic_confirm(&self.probe, f).await {
+                    Ok(reproduction) => Verdict::Verified { reproduction },
+                    Err(sem) => Verdict::Rejected {
+                        reason: format!("{reason}; semantic: {sem}"),
+                    },
+                }
+            }
         }
     }
 }
@@ -48,7 +57,14 @@ impl Validator for ClassBoundReplayValidator {
             Ok(reproduction) => Verdict::Verified {
                 reproduction: format!("{reproduction} (generic replay — no dedicated {:?} validator)", self.cls),
             },
-            Err(reason) => Verdict::Rejected { reason },
+            Err(reason) => match crate::validator::semantic_confirm(&self.probe, f).await {
+                Ok(reproduction) => Verdict::Verified {
+                    reproduction: format!("{reproduction} (semantic oracle — no dedicated {:?} validator)", self.cls),
+                },
+                Err(sem) => Verdict::Rejected {
+                    reason: format!("{reason}; semantic: {sem}"),
+                },
+            },
         }
     }
 }

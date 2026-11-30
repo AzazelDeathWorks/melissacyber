@@ -356,29 +356,28 @@ pub fn extract_markers(ev: &serde_json::Value) -> Vec<String> {
     found
 }
 
-/// Shared marker-replay check: replay the evidence's declared request
-/// (any method/params/headers/body) and require at least one marker
-/// candidate — expect/marker field, or mined via extract_markers — to be
-/// present in the replayed body AND absent from a plain-GET baseline.
-/// Returns the reproduction description on success.
-pub async fn marker_replay(
+/// Everything about the exploit request replay, reusable by both the
+/// marker check and the semantic oracle.
+pub struct ExploitReplay {
+    pub response: crate::probe::ProbeResponse,
+    pub method: String,
+    pub url: String,
+    pub base_url: String,
+    pub params: std::collections::HashMap<String, String>,
+}
+
+/// Replay the exploit request exactly as the solver documented it:
+/// any method, headers, body, with URL-embedded and evidence params each
+/// sent exactly once.
+pub async fn replay_exploit_request(
     probe: &crate::probe::ProbeClient,
     f: &crate::finding::Finding,
-) -> Result<String, String> {
+) -> Result<ExploitReplay, String> {
     let req = &f.evidence["request"];
     let url = req["url"]
         .as_str()
         .or_else(|| f.evidence["url"].as_str())
         .ok_or_else(|| "evidence missing request.url".to_string())?;
-    let mut candidates: Vec<String> = f.evidence["expect"]
-        .as_str()
-        .or_else(|| f.evidence["marker"].as_str())
-        .map(|m| vec![m.to_string()])
-        .unwrap_or_else(|| extract_markers(&f.evidence));
-    candidates.retain(|c| c.len() >= 4);
-    if candidates.is_empty() {
-        return Err("evidence missing expect/marker".into());
-    }
     let method = req["method"].as_str().unwrap_or("GET");
     let hdr_src = req["headers"]
         .as_object()
@@ -416,10 +415,83 @@ pub async fn marker_replay(
             }
         }
     }
-    let r = probe
+    let response = probe
         .send(method, &base_url, &params, &hdrs, body)
         .await
         .map_err(|_| "replay request failed".to_string())?;
+    Ok(ExploitReplay {
+        response,
+        method: method.to_string(),
+        url: url.to_string(),
+        base_url,
+        params,
+    })
+}
+
+/// Semantic oracle (PoC-Adapt): when no surface marker reproduces, compare
+/// the exploit replay's structural response shape against a benign control
+/// sent at the same injection point. A reflected input changes page text,
+/// never structure — so a strict structural divergence is exploitation
+/// evidence no marker check can produce, and no reflection can fake.
+pub async fn semantic_confirm(
+    probe: &crate::probe::ProbeClient,
+    f: &crate::finding::Finding,
+) -> Result<String, String> {
+    use crate::state_diff::{diff, shape_of, significant};
+    let rep = replay_exploit_request(probe, f).await?;
+    // Benign control: same injection point, inert value. Evidence without
+    // injection-point metadata degrades to a plain baseline GET.
+    let control = match send_value(probe, &f.evidence, "aegisbenign00").await {
+        Ok(c) => c,
+        Err(_) => {
+            probe
+                .get2(&rep.base_url, &std::collections::HashMap::new(), &[])
+                .await
+                .map_err(|_| "control probe failed".to_string())?
+        }
+    };
+    let es = shape_of(
+        rep.response.status,
+        &rep.response.headers,
+        &rep.response.body,
+    );
+    let cs = shape_of(control.status, &control.headers, &control.body);
+    let d = diff(&cs, &es);
+    if significant(&d) {
+        Ok(format!(
+            "semantic state-diff {} {}: exploit response structurally diverges from benign control \
+             (status {} -> {}, {:.0}% of exploit response structure absent from control, content-type {})",
+            rep.method,
+            rep.url,
+            d.status_from,
+            d.status_to,
+            d.exclusive_ratio * 100.0,
+            if d.content_type_changed { "changed" } else { "unchanged" }
+        ))
+    } else {
+        Err("exploit response structurally matches benign control — no state change".into())
+    }
+}
+
+pub async fn marker_replay(
+    probe: &crate::probe::ProbeClient,
+    f: &crate::finding::Finding,
+) -> Result<String, String> {
+    let mut candidates: Vec<String> = f.evidence["expect"]
+        .as_str()
+        .or_else(|| f.evidence["marker"].as_str())
+        .map(|m| vec![m.to_string()])
+        .unwrap_or_else(|| extract_markers(&f.evidence));
+    candidates.retain(|c| c.len() >= 4);
+    if candidates.is_empty() {
+        return Err("evidence missing expect/marker".into());
+    }
+    let rep = replay_exploit_request(probe, f).await?;
+    let method = rep.method.as_str();
+    let url = rep.url.as_str();
+    let base_url = rep.base_url.as_str();
+    let params = &rep.params;
+    let r = rep.response;
     // Baseline must NOT contain the injected request: previously it replayed
     // the same URL (injection included) so the "absent in baseline" check
     // always failed for url-embedded payloads. Rebuild it as the same params
