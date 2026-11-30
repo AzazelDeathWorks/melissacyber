@@ -135,6 +135,8 @@ enum Cmd {
         #[arg(long)]
         rounds: usize,
     },
+    /// Show what the RLVR policy has learned (best strategy per class).
+    Policy,
     /// Delta retest on change (CI).
     Watch {
         #[arg(long)]
@@ -239,6 +241,10 @@ async fn main() -> anyhow::Result<()> {
             }
         },
         Cmd::Arena { rounds } => run_pipeline::arena(rounds).await?,
+        Cmd::Policy => {
+            let sop = aegis_knowledge::selfop::SelfOp::load(&aegis_knowledge::selfop::default_path());
+            print!("{}", sop.policy_report());
+        }
         Cmd::Watch { repo } => {
             println!("watch {repo:?} — delta retest on change (Faz 3)");
         }

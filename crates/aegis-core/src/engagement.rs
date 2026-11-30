@@ -7,7 +7,7 @@ use crate::prompts;
 use crate::runner::run_agent;
 use aegis_gateway::LlmProvider;
 use aegis_kg::KnowledgeGraph;
-use aegis_knowledge::selfop::SelfOp;
+use aegis_knowledge::selfop::{append_trajectory, shaped_reward, severity_weight, trajectory_path, SelfOp};
 use aegis_knowledge::PatternLibrary;
 use aegis_scope::Scope;
 use aegis_tools::{Spend, SpawnRequest, ToolRegistry};
@@ -411,9 +411,9 @@ pub async fn run_engagement(
         .find_map(|t| reqwest::Url::parse(&t.value).ok().and_then(|u| u.host_str().map(String::from)))
         .unwrap_or_default();
     let few_shot = ctx.patterns.lock().unwrap().few_shot_for(&target_host, 5);
-    // objective key -> selfop variant id, so verdicts can reward the
-    // prompt variant that produced them.
-    let variant_map = Arc::new(Mutex::new(std::collections::HashMap::<String, String>::new()));
+    // objective key -> (selfop variant id, class context), so verdicts can
+    // reward the prompt variant that produced them in the right context.
+    let variant_map = Arc::new(Mutex::new(std::collections::HashMap::<String, (String, String)>::new()));
     let mut handles = vec![];
     let mut solver_runs = 0usize;
     // Param-less sweeps: info disclosure + CORS on every endpoint.
@@ -483,13 +483,14 @@ pub async fn run_engagement(
             if !hint_block.is_empty() {
                 objective.push_str(&format!("\nVerified patterns from past engagements:\n{hint_block}"));
             }
-            let variant = ctx.selfop.lock().unwrap().pick().map(|v| (v.id.clone(), v.hint.clone()));
+            let class_ctx = format!("{class:?}").to_lowercase();
+            let variant = ctx.selfop.lock().unwrap().pick_ctx(&class_ctx);
             let mut sys_extra = String::new();
             if let Some((vid, hint)) = variant {
                 variant_map
                     .lock()
                     .unwrap()
-                    .insert(format!("{}|{}|{:?}", task.url, param.name, class), vid);
+                    .insert(format!("{}|{}|{:?}", task.url, param.name, class), (vid, class_ctx.clone()));
                 if !hint.is_empty() {
                     sys_extra = format!("\n\nStrategy hint (self-evolved): {hint}");
                 }
@@ -618,7 +619,7 @@ pub async fn run_engagement(
             tx: mpsc::Sender<(Finding, Verdict)>,
             critic: Option<Arc<dyn LlmProvider>>,
             patterns: Arc<Mutex<PatternLibrary>>,
-            variant_map: Arc<Mutex<std::collections::HashMap<String, String>>>,
+            variant_map: Arc<Mutex<std::collections::HashMap<String, (String, String)>>>,
             selfop: Arc<Mutex<SelfOp>>,
             cand: Arc<Mutex<usize>>,
             pfk: Arc<Mutex<usize>>,
@@ -766,19 +767,52 @@ pub async fn run_engagement(
                                 &format!("{}{}?{}=", host, path, param),
                                 reproduction,
                             );
-                            if let Some(vid) = variant_map.lock().unwrap()
+                            if let Some((vid, cctx)) = variant_map.lock().unwrap()
                                 .get(&format!("{}|{}|{:?}", f.evidence["url"].as_str().unwrap_or(""), param, f.class))
                                 .cloned()
                             {
-                                selfop.lock().unwrap().record(&vid, true);
+                                let w = severity_weight(&format!("{:?}", f.severity));
+                                let r = shaped_reward(true, false, w);
+                                selfop.lock().unwrap().record_ctx(&cctx, &vid, r);
+                                let _ = append_trajectory(
+                                    &trajectory_path(),
+                                    &serde_json::json!({
+                                        "context": cctx,
+                                        "action": vid,
+                                        "reward": r,
+                                        "verified": true,
+                                        "class": format!("{:?}", f.class),
+                                        "url": f.evidence["url"].as_str().unwrap_or(""),
+                                        "ts": std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.as_secs())
+                                            .unwrap_or(0),
+                                    }),
+                                );
                             }
                         }
                         Verdict::Rejected { reason } => {
-                            if let Some(vid) = variant_map.lock().unwrap()
+                            if let Some((vid, cctx)) = variant_map.lock().unwrap()
                                 .get(&format!("{}|{}|{:?}", f.evidence["url"].as_str().unwrap_or(""), f.evidence["param"].as_str().unwrap_or(""), f.class))
                                 .cloned()
                             {
-                                selfop.lock().unwrap().record(&vid, false);
+                                let r = shaped_reward(false, true, 0.0);
+                                selfop.lock().unwrap().record_ctx(&cctx, &vid, r);
+                                let _ = append_trajectory(
+                                    &trajectory_path(),
+                                    &serde_json::json!({
+                                        "context": cctx,
+                                        "action": vid,
+                                        "reward": r,
+                                        "verified": false,
+                                        "class": format!("{:?}", f.class),
+                                        "url": f.evidence["url"].as_str().unwrap_or(""),
+                                        "ts": std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.as_secs())
+                                            .unwrap_or(0),
+                                    }),
+                                );
                             }
                             info!(title=%f.title,%reason,"finding rejected");
                             *rej.lock().unwrap() += 1;
@@ -809,7 +843,7 @@ pub async fn run_engagement(
                            tx: &mpsc::Sender<(Finding, Verdict)>,
                            critic: &Option<Arc<dyn LlmProvider>>,
                            patterns: &Arc<Mutex<PatternLibrary>>,
-                           vmap: &Arc<Mutex<std::collections::HashMap<String, String>>>,
+                           vmap: &Arc<Mutex<std::collections::HashMap<String, (String, String)>>>,
                            sop: &Arc<Mutex<SelfOp>>,
                            cand: &Arc<Mutex<usize>>,
                            pfk: &Arc<Mutex<usize>>,
