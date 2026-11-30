@@ -16,6 +16,7 @@ pub mod prompts;
 pub mod runner;
 pub mod search;
 pub mod spec_loader;
+pub mod state;
 pub mod variant;
 
 pub use arena::{apply, append_trace, judge, rule_from_attack, rule_matches, ArenaScore, ArenaTrace};

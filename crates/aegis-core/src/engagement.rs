@@ -1071,6 +1071,29 @@ pub async fn run_engagement(
             }
         }
     }
+    // T8 formal state encoding: escalation solvers get the structured
+    // KG-derived digest — verified ledger, coverage matrix, frontier —
+    // so they chain on what is known instead of re-deriving transcripts.
+    let state_block = {
+        let tested: std::collections::HashSet<String> = jobs
+            .iter()
+            .map(|(t, p, c)| crate::variant::seen_key(*c, &t.url, &p.name))
+            .collect();
+        let snap = verified_so_far.lock().unwrap().clone();
+        let v: Vec<(FindingClass, String, String, String)> = snap
+            .iter()
+            .map(|(f, _)| {
+                (
+                    f.class,
+                    f.evidence["url"].as_str().unwrap_or("").to_string(),
+                    f.evidence["param"].as_str().unwrap_or("").to_string(),
+                    format!("{:?}", f.severity).to_lowercase(),
+                )
+            })
+            .collect();
+        let kg = ctx.kg.lock().unwrap();
+        crate::state::render(&crate::state::encode_state(&kg, &tested, &v, 10))
+    };
     for objective in follow_ups.iter().take(4) {
         if solver_runs >= ctx.budget.max_agents || ctx.budget.exhausted() {
             break;
@@ -1085,7 +1108,8 @@ pub async fn run_engagement(
         let tdir = ctx.traces_dir.clone();
         escalation_runs += 1;
         solver_runs += 1;
-        if let Ok(o) = run_agent(provider, &reg, "solver", sys, objective.clone(), ctx.solver_turns, spend, price, ctx.policy.as_deref()).await {
+        let objective_with_state = format!("{objective}\n\n{state_block}");
+        if let Ok(o) = run_agent(provider, &reg, "solver", sys, objective_with_state, ctx.solver_turns, spend, price, ctx.policy.as_deref()).await {
             let _ = std::fs::write(
                 tdir.join(format!("solver-escalation-{}.jsonl", Uuid::new_v4())),
                 o.transcript.iter().map(|m| serde_json::to_string(m).unwrap_or_default()).collect::<Vec<_>>().join("\n"),
