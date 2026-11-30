@@ -122,12 +122,11 @@ fn scan_file(p: &Path, hits: &mut Vec<SinkHit>) {
     let lang = ext_of(p);
     for (lineno, line) in content.lines().enumerate() {
         let trimmed = line.trim();
-        if trimmed.starts_with("//") || trimmed.starts_with('#') && lang == "py" {
-            // comments don't execute — except a python comment IS '#',
-            // handled above; c-style comments skipped
-            if trimmed.starts_with("//") {
-                continue;
-            }
+        // comments don't execute — `//` for c-style languages, `#` for
+        // python/shell-style. A commented-out sink is not a sink.
+        let is_comment = trimmed.starts_with("//") || (lang == "py" && trimmed.starts_with('#'));
+        if is_comment {
+            continue;
         }
         for (pat, kind, langs) in PATTERNS {
             if !langs.contains(&lang.as_str()) {
@@ -190,6 +189,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("target")).unwrap();
         std::fs::write(dir.path().join("target/gen.c"), "strcpy(a,b)").unwrap();
         std::fs::write(dir.path().join("x.c"), "// strcpy in comment\n").unwrap();
+        std::fs::write(dir.path().join("y.py"), "# os.system(x) — commented out\n").unwrap();
         let hits = scan_tree(dir.path());
         assert!(hits.is_empty(), "target/ and comments must not scan");
     }
