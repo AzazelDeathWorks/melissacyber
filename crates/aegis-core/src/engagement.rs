@@ -416,6 +416,10 @@ pub async fn run_engagement(
     let variant_map = Arc::new(Mutex::new(std::collections::HashMap::<String, (String, String)>::new()));
     let mut handles = vec![];
     let mut solver_runs = 0usize;
+    // Escalate-on-stuck (difficulty-aware routing): a solver that hits the
+    // turn cap without ever submitting gets one retry on the role's
+    // escalate_to model, when models.yaml configures one.
+    let esc_solver = provider_for("solver:escalated");
     // Param-less sweeps: info disclosure + CORS on every endpoint.
     let mut sweep_jobs: Vec<(String, FindingClass)> = vec![];
     if ctx.sweeps {
@@ -504,9 +508,17 @@ pub async fn run_engagement(
             let tdir = ctx.traces_dir.clone();
             let policy = ctx.policy.clone();
             let route_for_task = route_key.clone();
+            let esc = esc_solver.clone();
             handles.push(tokio::spawn(async move {
                 let _p = permit.acquire().await.unwrap();
-                let r = run_agent(provider, &reg, "solver", sys, objective, turns, spend, price, policy.as_deref()).await;
+                let mut r = run_agent(provider, &reg, "solver", sys.clone(), objective.clone(), turns, spend.clone(), price, policy.as_deref()).await;
+                let stuck = matches!(&r, Ok(o) if o.finished_reason == "max_turns" && !o.saw_submit);
+                if stuck {
+                    if let Some(escp) = esc {
+                        info!("solver exhausted turn cap without submitting — escalating to stronger model");
+                        r = run_agent(escp, &reg, "solver", sys, objective, turns, spend, price, policy.as_deref()).await;
+                    }
+                }
                 if let Ok(o) = &r {
                     let tid = Uuid::new_v4();
                     let _ = std::fs::write(
@@ -1063,7 +1075,9 @@ pub async fn run_engagement(
         if solver_runs >= ctx.budget.max_agents || ctx.budget.exhausted() {
             break;
         }
-        let Some(provider) = provider_for("solver") else { break };
+        // Milestone/post-exploitation objectives are the hardest reasoning
+        // work — route them to the escalation model when one is configured.
+        let Some(provider) = provider_for("solver:escalated").or_else(|| provider_for("solver")) else { break };
         let reg = ctx.registry.clone();
         let sys = prompts::solver_system(&ctx.scope);
         let spend = ctx.spend.clone();

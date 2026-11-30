@@ -27,6 +27,10 @@ pub struct AgentOutcome {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub finished_reason: String,
+    /// The agent called validator_submit at least once. A max_turns exit
+    /// without it means the solver got stuck enumerating — the signal for
+    /// escalate-on-stuck model routing.
+    pub saw_submit: bool,
 }
 
 const TOOL_MAX_BYTES: usize = 32 * 1024;
@@ -96,6 +100,7 @@ pub async fn run_agent(
                 input_tokens: in_tok,
                 output_tokens: out_tok,
                 finished_reason: "max_turns".into(),
+                saw_submit,
             });
         }
         turns += 1;
@@ -151,6 +156,7 @@ pub async fn run_agent(
                 input_tokens: in_tok,
                 output_tokens: out_tok,
                 finished_reason: "completed".into(),
+                saw_submit,
             });
         }
 

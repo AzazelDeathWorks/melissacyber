@@ -132,6 +132,11 @@ fn env_provider_for() -> anyhow::Result<ProviderFor> {
         None
     };
     Ok(Arc::new(move |role: &str| -> Option<Arc<dyn LlmProvider>> {
+        // "solver:escalated" convention: resolve the role's escalate_to spec.
+        // Absent config or key simply yields None — callers fall back.
+        if role.ends_with(":escalated") {
+            return router.as_ref().and_then(|r| r.escalation_for(role));
+        }
         if let Some(r) = &router {
             if let Some(assignment) = r.resolve(role) {
                 for spec in std::iter::once(&assignment.model).chain(assignment.fallback.iter()) {

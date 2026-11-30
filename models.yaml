@@ -22,3 +22,9 @@ critic:
   model: custom|https://api.experientiallabs.ai/v1/deepseek-v4.1-flash-uncensored
   cost_in: 0.23
   cost_out: 0.9
+# escalate_to: optional stronger model a task escalates to when the primary
+# gets stuck (turn cap without a submit) — difficulty-aware routing. Milestone
+# follow-up objectives also prefer it. Example:
+# solver:
+#   model: custom|https://api.experientiallabs.ai/v1/deepseek-v4.1-flash-uncensored
+#   escalate_to: anthropic/claude-sonnet-4-5

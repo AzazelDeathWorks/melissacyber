@@ -31,6 +31,11 @@ pub struct RoleAssignment {
     /// USD per 1M output tokens.
     #[serde(default)]
     pub cost_out: Option<f64>,
+    /// Escalation spec: a stronger/slower model the router hands a task to
+    /// when the primary one gets stuck (max_turns, no submit). Resolved
+    /// only when requested — absent means no escalation for the role.
+    #[serde(default)]
+    pub escalate_to: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -118,6 +123,7 @@ impl ModelRouter {
                     fallback: vec![],
                     cost_in: None,
                     cost_out: None,
+                    escalate_to: None,
                 },
                 other => serde_yaml::from_value(other)?,
             };
@@ -153,5 +159,48 @@ impl ModelRouter {
             }
         }
         Ok(chain)
+    }
+
+    /// The escalation provider for a role (`<role>:escalated` convention),
+    /// or None when the role has no `escalate_to` configured or its spec
+    /// fails to build (missing key etc. — absence is not an error).
+    pub fn escalation_for(&self, role: &str) -> Option<Arc<dyn LlmProvider>> {
+        let role = role.strip_suffix(":escalated").unwrap_or(role);
+        let ra = self.resolve(role)?;
+        let spec = ra.escalate_to.as_ref()?;
+        build_provider(spec).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escalation_absent_means_none() {
+        let r = ModelRouter::from_yaml("solver:\n  model: ollama/qwen3\n").unwrap();
+        assert!(r.escalation_for("solver").is_none());
+        assert!(r.escalation_for("solver:escalated").is_none());
+    }
+
+    #[test]
+    fn escalation_resolves_ollama_without_key() {
+        let yaml = "solver:\n  model: ollama/qwen3\n  escalate_to: ollama/whiterabbitneo-70b\n";
+        let r = ModelRouter::from_yaml(yaml).unwrap();
+        // ollama needs no key, so the escalation provider builds.
+        assert!(r.escalation_for("solver").is_some());
+        assert!(r.escalation_for("solver:escalated").is_some());
+        // Unknown roles yield nothing.
+        assert!(r.escalation_for("nonexistent").is_none());
+    }
+
+    #[test]
+    fn escalation_missing_key_yields_none_not_error() {
+        let yaml = "solver:\n  model: ollama/qwen3\n  escalate_to: anthropic/claude-opus-4.5\n";
+        let r = ModelRouter::from_yaml(yaml).unwrap();
+        // No ANTHROPIC_API_KEY in the test env => absent, not fatal.
+        if std::env::var("ANTHROPIC_API_KEY").is_err() {
+            assert!(r.escalation_for("solver").is_none());
+        }
     }
 }
