@@ -145,6 +145,15 @@ enum Cmd {
     },
     /// Show what the RLVR policy has learned (best strategy per class).
     Policy,
+    /// Static sink scan of a source tree (T3 program analysis); with
+    /// --harness also writes fuzz harness templates for supported sinks.
+    PwnScan {
+        /// Source directory to scan.
+        dir: std::path::PathBuf,
+        /// Write harness templates next to the scan report.
+        #[arg(long)]
+        harness: bool,
+    },
     /// Delta retest on change (CI).
     Watch {
         #[arg(long)]
@@ -251,6 +260,24 @@ async fn main() -> anyhow::Result<()> {
             }
         },
         Cmd::Arena { rounds, target } => run_pipeline::arena(rounds, target).await?,
+        Cmd::PwnScan { dir, harness } => {
+            let hits = aegis_pwn::scan_tree(&dir);
+            println!("{}", aegis_pwn::summarize(&hits));
+            if harness {
+                let mut written = 0;
+                for h in &hits {
+                    if let Some(t) = aegis_pwn::harness_for(h) {
+                        let out = dir.join(format!("aegis_{}", t.filename));
+                        std::fs::write(&out, &t.source)?;
+                        println!("harness -> {} (todo: {})", out.display(), t.todo);
+                        written += 1;
+                    }
+                }
+                if written == 0 {
+                    println!("no harnessable sinks (rust/c/cpp memory or format-string sinks)");
+                }
+            }
+        }
         Cmd::Policy => {
             let sop = aegis_knowledge::selfop::SelfOp::load(&aegis_knowledge::selfop::default_path());
             print!("{}", sop.policy_report());

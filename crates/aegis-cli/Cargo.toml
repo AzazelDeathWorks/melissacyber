@@ -31,6 +31,7 @@ aegis-validate = { path = "../aegis-validate" }
 aegis-kg = { path = "../aegis-kg" }
 aegis-knowledge = { path = "../aegis-knowledge" }
 aegis-blue = { path = "../aegis-blue" }
+aegis-pwn = { path = "../aegis-pwn" }
 aegis-evidence = { path = "../aegis-evidence" }
 
 [dev-dependencies]
