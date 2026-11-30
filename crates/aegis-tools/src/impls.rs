@@ -1446,6 +1446,246 @@ impl BrowserSteerTool {
     }
 }
 
+// ---------- external tool wrappers (nmap / nuclei / sqlmap) ----------
+// Standard security tooling behind the same contract as everything else:
+// scope-checked target, argv-only invocation (no shell — nothing the model
+// writes can ever become a shell command), bounded runtime, capped output.
+// A missing binary degrades to a clean error, never a crash.
+
+const EXT_MAX_BYTES: usize = 24 * 1024;
+
+async fn run_ext(bin: &str, args: &[String], timeout_s: u64) -> Result<String, ToolError> {
+    let spawn = tokio::process::Command::new(bin)
+        .args(args)
+        .output();
+    let res = match tokio::time::timeout(std::time::Duration::from_secs(timeout_s), spawn).await {
+        Ok(r) => r,
+        Err(_) => return Err(ToolError::Timeout),
+    };
+    let out = res.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ToolError::Sandbox(format!("{bin} not installed — install it or use the native tools"))
+        } else {
+            ToolError::Net(format!("{bin} spawn failed: {e}"))
+        }
+    })?;
+    let mut s = String::from_utf8_lossy(&out.stdout).to_string();
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let tail: String = stderr.chars().take(400).collect();
+        s.push_str(&format!("\n[exit {:?}] {}", out.status.code(), tail));
+    }
+    if s.len() > EXT_MAX_BYTES {
+        s.truncate(EXT_MAX_BYTES);
+        s.push_str("\n...[output truncated]");
+    }
+    Ok(s)
+}
+
+fn valid_port_spec(p: &str) -> bool {
+    !p.is_empty()
+        && p.len() < 200
+        && p.chars()
+            .all(|c| c.is_ascii_digit() || c == ',' || c == '-')
+}
+
+fn valid_word_list(w: &str) -> bool {
+    !w.is_empty()
+        && w.len() < 200
+        && w.chars().all(|c| c.is_ascii_alphanumeric() || c == ',' || c == '-' || c == '_')
+}
+
+fn host_of(url: &str) -> Option<String> {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(String::from))
+}
+
+/// nmap service/version scan — beyond the native TCP-connect portscan:
+/// service banners, versions, script output.
+pub struct NmapScanTool {
+    pub allow: Allowlist,
+}
+
+#[async_trait::async_trait]
+impl Tool for NmapScanTool {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "nmap_scan",
+            "nmap service/version scan of an in-scope host (requires nmap installed). \
+             profile=fast: top ports + light version detection; deep: top-1000 + default scripts.",
+            json!({"type":"object","properties":{
+                "host":{"type":"string"},
+                "ports":{"type":"string","description":"nmap port spec e.g. 80,443,8000-8100 (optional)"},
+                "profile":{"type":"string","enum":["fast","deep"]}
+            },"required":["host"]}),
+            &["*"],
+        )
+    }
+    async fn call(&self, args: Value) -> Result<ToolOutput, ToolError> {
+        let host = arg_str(&args, "host")?;
+        if !self.allow.allows(host) {
+            return Err(ToolError::ScopeViolation(host.into()));
+        }
+        if host.chars().any(|c| !(c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == ':' || c == '/')) {
+            return Err(ToolError::Sandbox("invalid host characters".into()));
+        }
+        let deep = args["profile"].as_str() == Some("deep");
+        let mut argv: Vec<String> = vec!["-Pn".into(), "-n".into()];
+        if let Some(p) = args["ports"].as_str() {
+            if !valid_port_spec(p) {
+                return Err(ToolError::Sandbox("invalid ports spec".into()));
+            }
+            argv.push("-p".into());
+            argv.push(p.to_string());
+        } else if deep {
+            argv.push("--top-ports".into());
+            argv.push("1000".into());
+        } else {
+            argv.push("-F".into());
+        }
+        if deep {
+            argv.push("-sC".into());
+            argv.push("-sV".into());
+        } else {
+            argv.push("-sV".into());
+            argv.push("--version-light".into());
+        }
+        argv.push(host.to_string());
+        let s = run_ext("nmap", &argv, if deep { 300 } else { 120 }).await?;
+        let open: Vec<String> = s
+            .lines()
+            .filter(|l| l.contains("/tcp") && l.contains("open"))
+            .map(|l| l.trim().to_string())
+            .collect();
+        out(json!({"host": host, "open_services": open, "raw": s}))
+    }
+}
+
+/// nuclei template scan — hundreds of community vuln templates against
+/// one in-scope URL, results parsed into structured findings.
+pub struct NucleiScanTool {
+    pub allow: Allowlist,
+}
+
+#[async_trait::async_trait]
+impl Tool for NucleiScanTool {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "nuclei_scan",
+            "Run nuclei template scan against an in-scope URL (requires nuclei installed). \
+             Returns structured findings: template, severity, matcher.",
+            json!({"type":"object","properties":{
+                "url":{"type":"string"},
+                "severity":{"type":"string","description":"comma list e.g. high,critical (optional)"},
+                "tags":{"type":"string","description":"comma list e.g. cve,sqli (optional)"}
+            },"required":["url"]}),
+            &["solver", "discovery"],
+        )
+    }
+    async fn call(&self, args: Value) -> Result<ToolOutput, ToolError> {
+        let url = arg_str(&args, "url")?;
+        let host = host_of(url).ok_or_else(|| ToolError::Sandbox("invalid url".into()))?;
+        if !self.allow.allows(&host) {
+            return Err(ToolError::ScopeViolation(host));
+        }
+        let mut argv: Vec<String> = vec![
+            "-u".into(), url.to_string(),
+            "-jsonl".into(), "-silent".into(),
+            "-timeout".into(), "10".into(),
+            "-rl".into(), "50".into(),
+            "-no-color".into(),
+        ];
+        if let Some(sev) = args["severity"].as_str() {
+            if !valid_word_list(sev) {
+                return Err(ToolError::Sandbox("invalid severity list".into()));
+            }
+            argv.push("-severity".into());
+            argv.push(sev.to_string());
+        }
+        if let Some(tags) = args["tags"].as_str() {
+            if !valid_word_list(tags) {
+                return Err(ToolError::Sandbox("invalid tags list".into()));
+            }
+            argv.push("-tags".into());
+            argv.push(tags.to_string());
+        }
+        let s = run_ext("nuclei", &argv, 240).await?;
+        let mut findings = vec![];
+        for line in s.lines() {
+            if let Ok(v) = serde_json::from_str::<Value>(line) {
+                findings.push(json!({
+                    "template": v["template-id"].as_str().unwrap_or(""),
+                    "severity": v["info"]["severity"].as_str().unwrap_or(""),
+                    "name": v["info"]["name"].as_str().unwrap_or(""),
+                    "matched": v["matched-at"].as_str().unwrap_or(""),
+                    "matcher": v["matcher-name"].as_str().unwrap_or(""),
+                }));
+            }
+        }
+        out(json!({"url": url, "finding_count": findings.len(), "findings": findings}))
+    }
+}
+
+/// sqlmap confirmation pass — independent engine verification of a SQLi
+/// lead. Slow and noisy; bounded hard, meant as confirmation not discovery.
+pub struct SqlmapConfirmTool {
+    pub allow: Allowlist,
+}
+
+#[async_trait::async_trait]
+impl Tool for SqlmapConfirmTool {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "sqlmap_confirm",
+            "Confirm a SQLi lead with sqlmap against an in-scope GET-param URL (requires sqlmap). \
+             Independent-engine confirmation — strong evidence for the validator.",
+            json!({"type":"object","properties":{
+                "url":{"type":"string","description":"url with the injectable query param"},
+                "param":{"type":"string","description":"restrict testing to one param (optional)"}
+            },"required":["url"]}),
+            &["solver"],
+        )
+    }
+    async fn call(&self, args: Value) -> Result<ToolOutput, ToolError> {
+        let url = arg_str(&args, "url")?;
+        let host = host_of(url).ok_or_else(|| ToolError::Sandbox("invalid url".into()))?;
+        if !self.allow.allows(&host) {
+            return Err(ToolError::ScopeViolation(host));
+        }
+        let mut argv: Vec<String> = vec![
+            "-u".into(), url.to_string(),
+            "--batch".into(),
+            "--level".into(), "2".into(),
+            "--risk".into(), "1".into(),
+            "--smart".into(),
+            "-v".into(), "0".into(),
+            "--disable-color".into(),
+        ];
+        if let Some(p) = args["param"].as_str() {
+            if !valid_word_list(p) {
+                return Err(ToolError::Sandbox("invalid param".into()));
+            }
+            argv.push("-p".into());
+            argv.push(p.to_string());
+        }
+        let s = run_ext("sqlmap", &argv, 240).await?;
+        let vulnerable = s.contains("is vulnerable");
+        let evidence: Vec<String> = s
+            .lines()
+            .filter(|l| {
+                l.contains("is vulnerable")
+                    || l.contains("Type:")
+                    || l.contains("Payload:")
+                    || l.contains("injectable")
+            })
+            .map(|l| l.trim().to_string())
+            .take(20)
+            .collect();
+        out(json!({"url": url, "vulnerable": vulnerable, "evidence": evidence}))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::extract_input_value;

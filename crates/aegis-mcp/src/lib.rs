@@ -4,6 +4,7 @@
 //! to agents over MCP (rmcp). Also lets `aegis serve --mcp` expose the
 //! whole harness to external agents (Claude Code, Cursor) as tools.
 
+pub mod client;
 pub mod host;
 pub mod server;
 

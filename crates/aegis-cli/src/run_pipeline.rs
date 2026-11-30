@@ -357,6 +357,48 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         handle: handle.clone(),
     }));
     registry.register(Arc::new(impls::PayloadMutatorTool));
+    // External tool wrappers — scope-checked, argv-only, clean absence.
+    registry.register(Arc::new(impls::NmapScanTool { allow: allowlist.clone() }));
+    registry.register(Arc::new(impls::NucleiScanTool { allow: allowlist.clone() }));
+    registry.register(Arc::new(impls::SqlmapConfirmTool { allow: allowlist.clone() }));
+    // MCP client side (T7): consume external tool servers declared in
+    // mcp_servers.yaml — each remote tool lands as `mcp_<server>_<tool>`.
+    // A dead server costs a log line, never the engagement.
+    {
+        let confs = aegis_mcp::client::load_server_confs(std::path::Path::new("mcp_servers.yaml"));
+        for conf in confs {
+            match aegis_mcp::client::McpClient::spawn(&conf).await {
+                Ok(mut client) => match client.list_tools().await {
+                    Ok(tools) => {
+                        let shared: aegis_mcp::client::SharedMcpClient =
+                            std::sync::Arc::new(tokio::sync::Mutex::new(client));
+                        for t in tools.into_iter().take(24) {
+                            let remote = t["name"].as_str().unwrap_or("").to_string();
+                            if remote.is_empty() {
+                                continue;
+                            }
+                            registry.register(std::sync::Arc::new(
+                                aegis_mcp::client::McpRemoteTool {
+                                    client: shared.clone(),
+                                    name: format!("mcp_{}_{}", conf.name, remote),
+                                    remote_name: remote,
+                                    description: format!(
+                                        "[mcp:{}] {}",
+                                        conf.name,
+                                        t["description"].as_str().unwrap_or("")
+                                    ),
+                                    schema: t["inputSchema"].clone(),
+                                    roles: vec!["*".into()],
+                                },
+                            ));
+                        }
+                    }
+                    Err(e) => tracing::warn!(server = %conf.name, err = %e, "mcp server tools/list failed"),
+                },
+                Err(e) => tracing::warn!(server = %conf.name, err = %e, "mcp server failed to start"),
+            }
+        }
+    }
     registry.register(Arc::new(impls::BrowserTool {
         backend: backend.clone(),
         handle: handle.clone(),

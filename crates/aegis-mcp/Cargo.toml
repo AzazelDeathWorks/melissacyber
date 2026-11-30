@@ -18,6 +18,8 @@ uuid = { workspace = true }
 tokio = { workspace = true }
 aegis-sandbox = { path = "../aegis-sandbox" }
 aegis-validate = { path = "../aegis-validate" }
+aegis-tools = { path = "../aegis-tools" }
+serde_yaml = { workspace = true }
 
 [dev-dependencies]
 reqwest = { workspace = true }
