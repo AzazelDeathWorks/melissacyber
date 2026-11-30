@@ -1092,9 +1092,69 @@ pub async fn run_engagement(
             );
         }
     }
+
+    // --- Wave 3b: variant analysis (Big Sleep/AFuzz) — a verified finding's
+    // root cause is hypothesized against sibling endpoints sharing the same
+    // input pattern. Scenario tags dedup root-cause investigations; route
+    // keys dedup work already done in the main wave.
+    let mut variant_runs = 0usize;
+    {
+        let verified_snapshot = verified_so_far.lock().unwrap().clone();
+        if !verified_snapshot.is_empty() {
+            let mut scenario_seen = std::collections::HashSet::new();
+            let mut tested: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for (task, param, class) in &jobs {
+                tested.insert(crate::variant::seen_key(*class, &task.url, &param.name));
+            }
+            let analyst = provider_for("critic");
+            let mut variant_objectives: Vec<String> = vec![];
+            for (f, _) in &verified_snapshot {
+                if !scenario_seen.insert(crate::variant::scenario_tag(f)) {
+                    continue; // this root-cause pattern is already investigated
+                }
+                let url = f.evidence["url"].as_str().unwrap_or("");
+                let param = f.evidence["param"].as_str().unwrap_or("");
+                let siblings = {
+                    let kg = ctx.kg.lock().unwrap();
+                    crate::variant::sibling_targets(&kg, url, param)
+                };
+                if siblings.is_empty() {
+                    continue;
+                }
+                let root = crate::variant::root_cause(analyst.clone(), f).await;
+                for (surl, sparam) in siblings {
+                    if tested.contains(&crate::variant::seen_key(f.class, &surl, &sparam)) {
+                        continue;
+                    }
+                    variant_objectives.push(crate::variant::variant_objective(&root, f, &surl, &sparam));
+                }
+            }
+            for objective in variant_objectives.iter().take(6) {
+                if solver_runs >= ctx.budget.max_agents || ctx.budget.exhausted() {
+                    break;
+                }
+                let Some(provider) = provider_for("solver") else { break };
+                let reg = ctx.registry.clone();
+                let sys = prompts::solver_system(&ctx.scope);
+                let spend = ctx.spend.clone();
+                let price = ctx.prices.get("solver").copied();
+                let tdir = ctx.traces_dir.clone();
+                escalation_runs += 1;
+                variant_runs += 1;
+                solver_runs += 1;
+                if let Ok(o) = run_agent(provider, &reg, "solver", sys, objective.clone(), ctx.solver_turns, spend, price, ctx.policy.as_deref()).await {
+                    let _ = std::fs::write(
+                        tdir.join(format!("solver-variant-{}.jsonl", Uuid::new_v4())),
+                        o.transcript.iter().map(|m| serde_json::to_string(m).unwrap_or_default()).collect::<Vec<_>>().join("\n"),
+                    );
+                }
+            }
+        }
+    }
     jlog(&journal, serde_json::json!({
         "event":"done","solver_runs":solver_runs,"errors":solver_errors,
-        "escalations":escalation_runs,"rejected":*rejected.lock().unwrap()
+        "escalations":escalation_runs,"variant_runs":variant_runs,
+        "rejected":*rejected.lock().unwrap()
     }));
 
     // Grace window for escalated findings to reach the validators.
