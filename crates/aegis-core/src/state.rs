@@ -68,12 +68,13 @@ pub fn encode_state(
         let Some(url) = n.data["url"].as_str() else { continue };
         let entry = out.coverage.entry(url.to_string()).or_default();
         for key in tested {
-            // tested keys are "class:url:param" — variant::seen_key format
-            let mut parts = key.splitn(3, ':');
+            // variant::seen_key format: "class|url|param" (lowercased) —
+            // pipe-separated precisely because URLs contain colons.
+            let mut parts = key.splitn(3, '|');
             let (Some(cls), Some(u), Some(_p)) = (parts.next(), parts.next(), parts.next()) else {
                 continue;
             };
-            if u == url {
+            if u == url.to_lowercase() {
                 entry.entry(cls.to_string()).or_insert(Cell::Tested);
             }
         }
@@ -145,8 +146,8 @@ mod tests {
     fn encoding_is_deterministic() {
         let kg = KnowledgeGraph::default();
         let tested: std::collections::HashSet<String> = [
-            "sqli:http://t/item:id".to_string(),
-            "xss:http://t/search:q".to_string(),
+            "sqli|http://t/item|id".to_string(),
+            "xss|http://t/search|q".to_string(),
         ]
         .into();
         let verified = vec![(
@@ -164,7 +165,7 @@ mod tests {
     fn verified_cell_wins_over_tested() {
         let kg = KnowledgeGraph::default();
         let tested: std::collections::HashSet<String> =
-            ["sqli:http://t/item:id".to_string()].into();
+            ["sqli|http://t/item|id".to_string()].into();
         let verified = vec![(
             FindingClass::Sqli,
             "http://t/item".to_string(),
@@ -186,7 +187,7 @@ mod tests {
     fn render_stays_compact() {
         let kg = KnowledgeGraph::default();
         let tested: std::collections::HashSet<String> = (0..200)
-            .map(|i| format!("sqli:http://t/e{i}:p"))
+            .map(|i| format!("sqli|http://t/e{i}|p"))
             .collect();
         let enc = encode_state(&kg, &tested, &[], 10);
         let r = render(&enc);
