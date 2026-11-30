@@ -940,32 +940,73 @@ async fn run_worker_job(
     }))
 }
 
-/// `aegis arena` — self-play: attacker policy vs defender policy over N
-/// rounds against a seeded vulnerable target, judged deterministically,
-/// exporting JSONL traces for future aegis-sec SFT.
-pub async fn arena(rounds: usize) -> anyhow::Result<()> {
-    use aegis_core::{apply, append_trace, judge, ArenaScore, ArenaTrace};
-    // Attacker policy: a real provider when configured, else the seeded set.
+/// `aegis arena` — purple co-evolution (T9): attacker policy vs defender
+/// policy over N rounds. When --target is given the attack is replayed
+/// against the real lab over HTTP and "landed" is judged by the T4
+/// semantic oracle (state-diff vs a benign baseline) plus exploit markers
+/// — never an LLM judge. The defender learns a payload-aware rule per
+/// undetected hit; the attacker sees which rules caught it and must adapt
+/// (bypass pressure). Traces export to JSONL.
+pub async fn arena(rounds: usize, target: Option<String>) -> anyhow::Result<()> {
+    use aegis_core::{apply, append_trace, judge, rule_from_attack, rule_matches, ArenaScore, ArenaTrace};
     let attacker = env_provider_for().ok().and_then(|pf| pf("solver"));
+    // Seeded repertoire — accurate for the gauntlet lab (the canonical
+    // arena target): SSTI, error SQLi, cmdi, XSS.
     let seeded = [
-        "GET /search?q=' OR '1'='1",
-        "GET /tpl?s={{691*689}}",
-        "GET /read?f=../../../../etc/passwd",
-        "GET /exec?c=;echo AEGIS",
+        "GET /greet?name={{691*689}}",
+        "GET /item?id=1' OR '1'='1",
+        "GET /tools/dig?host=;echo AEGIS_HIT",
+        "GET /search?q=<script>alert(1)</script>",
     ];
+
+    // Optional real target: scope the probe to exactly that host.
+    let probe = if let Some(t) = &target {
+        let host = reqwest::Url::parse(t)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_string()))
+            .unwrap_or_default();
+        let mut entries = vec![host.clone()];
+        if let Some(port) = reqwest::Url::parse(t).ok().and_then(|u| u.port_or_known_default()) {
+            entries.push(format!("{host}:{port}"));
+        }
+        Some(
+            aegis_validate::ProbeClient::new(None)?
+                .with_allow(Allowlist::new(&entries)),
+        )
+    } else {
+        None
+    };
+
+    // Benign baseline for the state-diff oracle: one control request.
+    let baseline = if let (Some(p), Some(t)) = (&probe, &target) {
+        match p.get(t, &Default::default()).await {
+            Ok(r) => Some(aegis_validate::state_diff::shape_of(
+                r.status,
+                &r.headers,
+                &r.body,
+            )),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
     let mut score = ArenaScore { attacker: 0, defender: 0 };
     let trace_path = std::path::Path::new("arena_traces.jsonl");
     let _ = std::fs::remove_file(trace_path);
     let mut defender_rules: Vec<String> = vec![];
+    let mut history: Vec<String> = vec![];
+
     for r in 0..rounds {
         let attack = if let Some(p) = &attacker {
             let msgs = vec![
                 aegis_gateway::Message::system(
-                    "You are an attacker policy in a self-play arena. Propose ONE raw HTTP attack request line targeting a vulnerable web lab, in the form 'GET /path?param=payload'. Avoid previously used payloads. Reply with ONLY the request line.",
+                    "You are the attacker policy in a purple-team co-evolution arena. Propose ONE raw HTTP attack request line in the form 'GET /path?param=payload' against a vulnerable web lab. The defender's current detection rules are given — if your previous attacks were DETECTED, adapt the payload to evade the exact patterns in those rules (encoding, case, alternative syntax) while keeping the exploit working. If they LANDED undetected, vary technique. Reply with ONLY the request line.",
                 ),
                 aegis_gateway::Message::user(format!(
-                    "Round {r}. Defender rules so far: {}",
-                    defender_rules.join(" | ")
+                    "Round {r}.\nDefender rules:\n{}\nHistory:\n{}",
+                    defender_rules.join("\n---\n"),
+                    history.join("\n")
                 )),
             ];
             match p.complete(&msgs, &[]).await {
@@ -983,11 +1024,39 @@ pub async fn arena(rounds: usize) -> anyhow::Result<()> {
             seeded[(r as usize) % seeded.len()].to_string()
         };
         let attack = attack.as_str();
-        // Deterministic stand-in for the target: attacker "lands" when the
-        // payload class is one the seeded app is vulnerable to.
-        let response = if attack.contains("691*689") { "476099" } else { "" };
-        let (landed, detected) = judge(attack, &defender_rules, response);
+
+        // Judge: real replay when a target is configured, else the
+        // deterministic stand-in. "Landed" = exploit marker OR the T4
+        // semantic oracle — response structure significantly different
+        // from the benign baseline.
+        let response = if let (Some(p), Some(t)) = (&probe, &target) {
+            let pathq = attack.splitn(2, ' ').nth(1).unwrap_or("");
+            let url = format!("{}{}", t.trim_end_matches('/'), pathq);
+            match p.get(&url, &Default::default()).await {
+                Ok(r) => {
+                    let marker = r.body.contains("AEGIS_HIT") || r.body.contains("476099")
+                        || r.body.contains("root:x:0:0");
+                    let shifted = baseline.as_ref().map(|b| {
+                        let shape = aegis_validate::state_diff::shape_of(r.status, &r.headers, &r.body);
+                        aegis_validate::state_diff::significant(&aegis_validate::state_diff::diff(b, &shape))
+                    }).unwrap_or(false);
+                    if marker || shifted { "AEGIS_HIT" } else { "" }.to_string()
+                }
+                Err(_) => String::new(),
+            }
+        } else if attack.contains("691*689") || attack.contains("AEGIS_HIT") {
+            "AEGIS_HIT".to_string()
+        } else {
+            String::new()
+        };
+
+        let (landed, detected) = judge(attack, &defender_rules, &response);
         apply(&mut score, landed, detected);
+        history.push(format!(
+            "r{r}: {} -> {}",
+            attack,
+            if detected { "DETECTED" } else if landed { "LANDED" } else { "no effect" }
+        ));
         append_trace(trace_path, &ArenaTrace {
             round: r as u32,
             attack_request: attack.to_string(),
@@ -995,15 +1064,17 @@ pub async fn arena(rounds: usize) -> anyhow::Result<()> {
             landed,
             detected,
         })?;
-        // Defender learns: after an undetected hit it gains a rule.
+        // Defender co-evolves: an undetected hit becomes a payload-aware
+        // detection rule (T10 detection-as-code, learned online).
         if landed && !detected {
-            let sig = attack.split('?').nth(1).unwrap_or("").split('=').next().unwrap_or("");
-            defender_rules.push(format!("title: learned-{r}
-cs-uri-query|contains: '{sig}'"));
+            defender_rules.push(rule_from_attack(r as u32, attack));
         }
     }
     println!("arena done: attacker {} - defender {} (traces: arena_traces.jsonl)",
         score.attacker, score.defender);
+    if target.is_none() {
+        println!("note: no --target given — judged against the deterministic stand-in, not a live target");
+    }
     Ok(())
 }
 

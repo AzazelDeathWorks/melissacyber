@@ -138,6 +138,10 @@ enum Cmd {
     Arena {
         #[arg(long)]
         rounds: usize,
+        /// Live lab target URL — attacks are replayed over HTTP and judged
+        /// by the semantic state-diff oracle instead of the stand-in.
+        #[arg(long)]
+        target: Option<String>,
     },
     /// Show what the RLVR policy has learned (best strategy per class).
     Policy,
@@ -246,7 +250,7 @@ async fn main() -> anyhow::Result<()> {
                 println!("imported {} step(s) -> {}", doc["steps"].as_array().map(|s| s.len()).unwrap_or(0), out.display());
             }
         },
-        Cmd::Arena { rounds } => run_pipeline::arena(rounds).await?,
+        Cmd::Arena { rounds, target } => run_pipeline::arena(rounds, target).await?,
         Cmd::Policy => {
             let sop = aegis_knowledge::selfop::SelfOp::load(&aegis_knowledge::selfop::default_path());
             print!("{}", sop.policy_report());
