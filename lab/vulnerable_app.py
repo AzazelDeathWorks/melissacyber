@@ -48,4 +48,4 @@ if __name__ == "__main__":
     import sys
     port = int(sys.argv[1]) if len(sys.argv)>1 else 8899
     print(f"vulnerable lab on :{port}")
-    http.server.HTTPServer(("127.0.0.1",port),H).serve_forever()
+    http.server.ThreadingHTTPServer(("127.0.0.1",port),H).serve_forever()
