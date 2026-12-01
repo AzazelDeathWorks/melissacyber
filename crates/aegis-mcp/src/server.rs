@@ -4,7 +4,8 @@
 //!   aegis_oob          {action,token}  -> mint callback URL / fetch hits
 //!   aegis_validate     {class,title,evidence} -> runs the deterministic validator
 //!
-//! Workers POST outcomes with a UUID `result_id`. Consumers GET /results,
+//! Workers POST outcomes with a UUID `result_id` for retry deduplication.
+//! If it is omitted, the server assigns a new UUID. Consumers GET /results,
 //! process each ID idempotently, then POST /results/ack with a JSON array of IDs.
 //! GET /results/list is also non-destructive. Receipts for recently acknowledged
 //! IDs are kept in memory to suppress late worker retries.
@@ -257,21 +258,27 @@ async fn dispatch(st: &McpState, path: &str, body: &[u8]) -> (&'static str, Stri
             None => ("204 No Content", String::new()),
         },
         "POST /results" => {
-            let Ok(mut v) = serde_json::from_slice::<Value>(body) else {
+            let Ok(mut result) = serde_json::from_slice::<serde_json::Map<String, Value>>(body) else {
                 return (BAD_REQUEST, r#"{"error":"bad result json"}"#.into());
             };
-            let Some(id) = v["result_id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) else {
-                return (BAD_REQUEST, r#"{"error":"result_id must be a UUID"}"#.into());
-            };
-            v["result_id"] = json!(id);
             let mut results = st.results.lock().unwrap();
-            if results.acknowledged.contains(&id) || results.pending.iter().any(|(key, _)| *key == id) {
-                return ("200 OK", r#"{"stored":true}"#.into());
-            }
+            let id = match result.get("result_id") {
+                Some(value) => {
+                    let Some(id) = value.as_str().and_then(|id| Uuid::parse_str(id).ok()) else {
+                        return (BAD_REQUEST, r#"{"error":"result_id must be a UUID"}"#.into());
+                    };
+                    if results.acknowledged.contains(&id) || results.pending.iter().any(|(key, _)| *key == id) {
+                        return ("200 OK", r#"{"stored":true}"#.into());
+                    }
+                    id
+                }
+                None => Uuid::new_v4(),
+            };
             if results.pending.len() >= MAX_STORED_ITEMS {
                 return ("503 Service Unavailable", r#"{"error":"result store full"}"#.into());
             }
-            results.pending.push((id, v));
+            result.insert("result_id".into(), json!(id));
+            results.pending.push((id, Value::Object(result)));
             ("200 OK", r#"{"stored":true}"#.into())
         }
         "POST /results/ack" => {
@@ -345,6 +352,8 @@ mod tests {
         let st = state();
         let malformed = "POST /results HTTP/1.1\r\nAuthorization: Bearer test-token\r\nContent-Length: 1\r\n\r\n{";
         assert!(exchange(&st, malformed).await.starts_with("HTTP/1.1 400"));
+        let invalid_id = result_request("/results", &json!({"result_id":"not-a-uuid"}));
+        assert!(exchange(&st, &invalid_id).await.starts_with("HTTP/1.1 400"));
         assert!(st.results.lock().unwrap().pending.is_empty());
         fill_results(&st, MAX_STORED_ITEMS);
         st.jobs.lock().unwrap().resize(MAX_STORED_ITEMS, Value::Null);
@@ -352,6 +361,8 @@ mod tests {
             let request = result_request(path, &json!({"result_id":uuid::Uuid::new_v4()}));
             assert!(exchange(&st, &request).await.starts_with("HTTP/1.1 503"));
         }
+        let legacy = result_request("/results", &json!({"status":"done"}));
+        assert!(exchange(&st, &legacy).await.starts_with("HTTP/1.1 503"));
         assert_eq!(st.results.lock().unwrap().pending.len(), MAX_STORED_ITEMS);
         assert_eq!(st.jobs.lock().unwrap().len(), MAX_STORED_ITEMS);
     }
@@ -359,8 +370,6 @@ mod tests {
     #[tokio::test]
     async fn resubmitting_same_result_id_succeeds_without_using_capacity() {
         let st = state();
-        let missing_id = result_request("/results", &json!({}));
-        assert!(exchange(&st, &missing_id).await.starts_with("HTTP/1.1 400"));
         fill_results(&st, MAX_STORED_ITEMS - 1);
         let outcome = json!({"result_id":uuid::Uuid::new_v4(),"status":"done"});
         let post = result_request("/results", &outcome);
@@ -384,6 +393,24 @@ mod tests {
     }
 
     const FETCH_RESULTS: &str = "GET /results HTTP/1.1\r\nAuthorization: Bearer test-token\r\n\r\n";
+
+    #[tokio::test]
+    async fn result_without_id_is_fetchable_and_acknowledgeable() {
+        let st = state();
+        let post = result_request("/results", &json!({"status":"done"}));
+        assert!(exchange(&st, &post).await.starts_with("HTTP/1.1 200"));
+
+        let response = exchange(&st, FETCH_RESULTS).await;
+        assert!(response.starts_with("HTTP/1.1 200"));
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        let batch: Vec<Value> = serde_json::from_str(body).unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0]["status"], "done");
+        let id = Uuid::parse_str(batch[0]["result_id"].as_str().unwrap()).unwrap();
+        let ack = result_request("/results/ack", &json!([id]));
+        assert!(exchange(&st, &ack).await.ends_with(r#"{"acknowledged":1}"#));
+        assert!(exchange(&st, FETCH_RESULTS).await.ends_with("\r\n\r\n[]"));
+    }
 
     #[tokio::test]
     async fn acknowledging_results_frees_capacity_for_new_outcomes() {
