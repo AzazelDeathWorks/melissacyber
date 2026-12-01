@@ -463,14 +463,25 @@ pub(crate) async fn confirm_generic_replay(
         },
         Err(_) => return Verdict::NeedsRetry { reason: "equivalent control probe failed".into() },
     };
+    let mut shared_marker = false;
     for marker in &candidates {
-        if rep.response.body.contains(marker.as_str()) && !control.body.contains(marker.as_str()) {
+        if !rep.response.body.contains(marker.as_str()) {
+            continue;
+        }
+        if !control.body.contains(marker.as_str()) {
             return Verdict::Verified {
                 reproduction: format!("replayed {} {} -> marker '{marker}' absent in equivalent control", rep.method, rep.url),
             };
         }
+        shared_marker = true;
     }
-    Verdict::Rejected { reason: "no replay marker distinguished the response from its control".into() }
+    if shared_marker {
+        Verdict::NeedsRetry {
+            reason: "replay marker present in both exploit and equivalent control — cannot distinguish".into(),
+        }
+    } else {
+        Verdict::Rejected { reason: "replay marker no longer present in exploit response".into() }
+    }
 }
 
 fn replay_markers(f: &Finding) -> Vec<String> {
@@ -531,7 +542,68 @@ pub async fn marker_replay(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aegis_sandbox::Allowlist;
     use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    async fn generic_replay_with_fixture(method: &str) -> (Verdict, Vec<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut requests = Vec::new();
+        let server = async {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                requests.push(line.trim_end().to_string());
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let body = "fixture-marker";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.get_mut().write_all(response.as_bytes()).await.unwrap();
+            }
+        };
+        let f = Finding {
+            id: uuid::Uuid::new_v4(),
+            class: FindingClass::Other,
+            severity: crate::Severity::Info,
+            title: "generic replay fixture".into(),
+            evidence: json!({
+                "request": {"method": method, "url": format!("http://{addr}/?item=test")},
+                "param": "item",
+                "expect": "fixture-marker",
+            }),
+            verified: false,
+        };
+        let probe = crate::probe::ProbeClient::new(None)
+            .unwrap()
+            .with_allow(Allowlist::new(&["127.0.0.1".into()]));
+        let verdict = tokio::select! {
+            verdict = confirm_generic_replay(&probe, &f) => verdict,
+            () = server => unreachable!(),
+        };
+        (verdict, requests)
+    }
+
+    #[tokio::test]
+    async fn generic_replay_needs_retry_when_marker_is_in_both_responses() {
+        let (verdict, requests) = generic_replay_with_fixture("GET").await;
+        assert!(matches!(
+            verdict,
+            Verdict::NeedsRetry { reason }
+                if reason == "replay marker present in both exploit and equivalent control — cannot distinguish"
+        ));
+        assert_eq!(requests, ["GET /?item=test HTTP/1.1", "GET /?item=aegisbenign00 HTTP/1.1"]);
+    }
 
     #[test]
     fn param_sanitized() {
