@@ -13,6 +13,7 @@ pub mod oob;
 pub mod host;
 pub mod network;
 pub mod rate;
+pub mod redirect;
 pub mod session;
 
 pub use backend::{BackendKind, SandboxBackend, SandboxHandle, SandboxSpec};

@@ -16,7 +16,8 @@ thiserror = { workspace = true }
 async-trait = { workspace = true }
 uuid = { workspace = true }
 tokio = { workspace = true }
+reqwest = { workspace = true }
+ipnet = "2"
 
 [dev-dependencies]
 tokio = { workspace = true }
-reqwest = { workspace = true }

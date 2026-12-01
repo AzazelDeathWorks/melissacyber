@@ -356,29 +356,29 @@ pub fn extract_markers(ev: &serde_json::Value) -> Vec<String> {
     found
 }
 
-/// Shared marker-replay check: replay the evidence's declared request
-/// (any method/params/headers/body) and require at least one marker
-/// candidate — expect/marker field, or mined via extract_markers — to be
-/// present in the replayed body AND absent from a plain-GET baseline.
-/// Returns the reproduction description on success.
-pub async fn marker_replay(
+/// Original request context for comparing replay and control.
+pub struct ExploitReplay {
+    pub response: crate::probe::ProbeResponse,
+    pub method: String,
+    pub url: String,
+    pub base_url: String,
+    pub params: std::collections::HashMap<String, String>,
+    headers: Vec<(String, String)>,
+    body: Option<String>,
+}
+
+/// Replay the exploit request exactly as the solver documented it:
+/// any method, headers, body, with URL-embedded and evidence params each
+/// sent exactly once.
+pub async fn replay_exploit_request(
     probe: &crate::probe::ProbeClient,
     f: &crate::finding::Finding,
-) -> Result<String, String> {
+) -> Result<ExploitReplay, String> {
     let req = &f.evidence["request"];
     let url = req["url"]
         .as_str()
         .or_else(|| f.evidence["url"].as_str())
         .ok_or_else(|| "evidence missing request.url".to_string())?;
-    let mut candidates: Vec<String> = f.evidence["expect"]
-        .as_str()
-        .or_else(|| f.evidence["marker"].as_str())
-        .map(|m| vec![m.to_string()])
-        .unwrap_or_else(|| extract_markers(&f.evidence));
-    candidates.retain(|c| c.len() >= 4);
-    if candidates.is_empty() {
-        return Err("evidence missing expect/marker".into());
-    }
     let method = req["method"].as_str().unwrap_or("GET");
     let hdr_src = req["headers"]
         .as_object()
@@ -416,10 +416,104 @@ pub async fn marker_replay(
             }
         }
     }
-    let r = probe
-        .send(method, &base_url, &params, &hdrs, body)
+    let response = probe
+        .send(method, &base_url, &params, &hdrs, body.clone())
         .await
         .map_err(|_| "replay request failed".to_string())?;
+    Ok(ExploitReplay {
+        response,
+        method: method.to_string(),
+        url: url.to_string(),
+        base_url,
+        params,
+        headers: hdrs,
+        body,
+    })
+}
+
+pub(crate) async fn confirm_generic_replay(
+    probe: &crate::probe::ProbeClient,
+    f: &crate::finding::Finding,
+) -> Verdict {
+    let candidates = replay_markers(f);
+    if candidates.is_empty() {
+        return Verdict::NeedsRetry { reason: "evidence missing expect/marker".into() };
+    }
+    let method = f.evidence["request"]["method"].as_str().unwrap_or("GET");
+    if !method.eq_ignore_ascii_case("GET") {
+        return Verdict::NeedsRetry {
+            reason: "generic replay limited to GET to avoid repeated state changes".into(),
+        };
+    }
+    let rep = match replay_exploit_request(probe, f).await {
+        Ok(rep) => rep,
+        Err(reason) => return Verdict::NeedsRetry { reason },
+    };
+    let placement = f.evidence["in"]
+        .as_str()
+        .or_else(|| f.evidence["request"]["in"].as_str())
+        .unwrap_or("query");
+    let Some(param) = f.evidence["param"].as_str().filter(|p| {
+        placement == "query" && rep.params.contains_key(*p)
+    }) else {
+        return Verdict::NeedsRetry {
+            reason: "cannot establish an equivalent control without a replayed query parameter".into(),
+        };
+    };
+    let mut control_params = rep.params;
+    control_params.insert(param.to_string(), "aegisbenign00".into());
+    let control = match probe.send(&rep.method, &rep.base_url, &control_params, &rep.headers, rep.body).await {
+        Ok(control) if (200..300).contains(&control.status) => control,
+        Ok(control) => return Verdict::NeedsRetry {
+            reason: format!("equivalent control returned HTTP {}", control.status),
+        },
+        Err(_) => return Verdict::NeedsRetry { reason: "equivalent control probe failed".into() },
+    };
+    let mut shared_marker = false;
+    for marker in &candidates {
+        if !rep.response.body.contains(marker.as_str()) {
+            continue;
+        }
+        if !control.body.contains(marker.as_str()) {
+            return Verdict::Verified {
+                reproduction: format!("replayed {} {} -> marker '{marker}' absent in equivalent control", rep.method, rep.url),
+            };
+        }
+        shared_marker = true;
+    }
+    if shared_marker {
+        Verdict::NeedsRetry {
+            reason: "replay marker present in both exploit and equivalent control — cannot distinguish".into(),
+        }
+    } else {
+        Verdict::Rejected { reason: "replay marker no longer present in exploit response".into() }
+    }
+}
+
+fn replay_markers(f: &Finding) -> Vec<String> {
+    let mut candidates: Vec<String> = f.evidence["expect"]
+        .as_str()
+        .or_else(|| f.evidence["marker"].as_str())
+        .map(|m| vec![m.to_string()])
+        .unwrap_or_else(|| extract_markers(&f.evidence));
+    candidates.retain(|c| c.len() >= 4);
+    candidates
+}
+
+pub async fn marker_replay(
+    probe: &crate::probe::ProbeClient,
+    f: &crate::finding::Finding,
+) -> Result<String, String> {
+    let candidates = replay_markers(f);
+    if candidates.is_empty() {
+        return Err("evidence missing expect/marker".into());
+    }
+    let rep = replay_exploit_request(probe, f).await?;
+    let method = rep.method.as_str();
+    let url = rep.url.as_str();
+    let base_url = rep.base_url.as_str();
+    let params = &rep.params;
+    let r = rep.response;
     // Baseline must NOT contain the injected request: previously it replayed
     // the same URL (injection included) so the "absent in baseline" check
     // always failed for url-embedded payloads. Rebuild it as the same params
@@ -454,7 +548,79 @@ pub async fn marker_replay(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aegis_sandbox::Allowlist;
     use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    async fn generic_replay_with_fixture(method: &str) -> (Verdict, Vec<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut requests = Vec::new();
+        let server = async {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                requests.push(line.trim_end().to_string());
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let body = "fixture-marker";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.get_mut().write_all(response.as_bytes()).await.unwrap();
+            }
+        };
+        let f = Finding {
+            id: uuid::Uuid::new_v4(),
+            class: FindingClass::Other,
+            severity: crate::Severity::Info,
+            title: "generic replay fixture".into(),
+            evidence: json!({
+                "request": {"method": method, "url": format!("http://{addr}/?item=test")},
+                "param": "item",
+                "expect": "fixture-marker",
+            }),
+            verified: false,
+        };
+        let probe = crate::probe::ProbeClient::new(None)
+            .unwrap()
+            .with_allow(Allowlist::new(&["127.0.0.1".into()]));
+        let verdict = tokio::select! {
+            verdict = confirm_generic_replay(&probe, &f) => verdict,
+            () = server => unreachable!(),
+        };
+        (verdict, requests)
+    }
+
+    #[tokio::test]
+    async fn generic_replay_needs_retry_when_marker_is_in_both_responses() {
+        let (verdict, requests) = generic_replay_with_fixture("GET").await;
+        assert!(matches!(
+            verdict,
+            Verdict::NeedsRetry { reason }
+                if reason == "replay marker present in both exploit and equivalent control — cannot distinguish"
+        ));
+        assert_eq!(requests, ["GET /?item=test HTTP/1.1", "GET /?item=aegisbenign00 HTTP/1.1"]);
+    }
+
+    #[tokio::test]
+    async fn generic_replay_needs_retry_without_sending_non_get_requests() {
+        let (verdict, requests) = generic_replay_with_fixture("POST").await;
+        assert!(matches!(
+            verdict,
+            Verdict::NeedsRetry { reason }
+                if reason == "generic replay limited to GET to avoid repeated state changes"
+        ));
+        assert!(requests.is_empty(), "unexpected requests: {requests:?}");
+    }
 
     #[test]
     fn param_sanitized() {

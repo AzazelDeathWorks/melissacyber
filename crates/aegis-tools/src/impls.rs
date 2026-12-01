@@ -4,6 +4,7 @@ use crate::registry::ToolRegistry;
 use crate::spec::{Tool, ToolError, ToolOutput, ToolSpec};
 use aegis_evidence::ArtifactStore;
 use aegis_kg::{KnowledgeGraph, Node, NodeKind};
+use aegis_sandbox::redirect::Redirect;
 use aegis_sandbox::{Allowlist, RateLimiter, SandboxBackend, SandboxHandle, SessionStore};
 use aegis_validate::{Finding, FindingClass, Severity};
 use serde_json::{json, Value};
@@ -29,6 +30,18 @@ fn arg_str<'a>(args: &'a Value, k: &str) -> Result<&'a str, ToolError> {
     args[k]
         .as_str()
         .ok_or_else(|| ToolError::Sandbox(format!("missing arg '{k}'")))
+}
+
+fn truncate_output(mut output: String, limit: usize, suffix: &str) -> String {
+    if output.len() > limit {
+        let mut end = limit;
+        while !output.is_char_boundary(end) {
+            end -= 1;
+        }
+        output.truncate(end);
+        output.push_str(suffix);
+    }
+    output
 }
 
 // ---------- terminal (docker exec inside the attack box) ----------
@@ -96,7 +109,7 @@ impl Tool for HttpTool {
         if !self.allow.allows(host) {
             return Err(ToolError::ScopeViolation(host.into()));
         }
-        let method = args["method"].as_str().unwrap_or("GET").to_string();
+        let mut redirect = Redirect::new(args["method"].as_str().unwrap_or("GET"));
         let mut url = parsed;
         let mut body = args["body"].as_str().map(String::from);
         let mut hops = 0;
@@ -104,29 +117,20 @@ impl Tool for HttpTool {
             if let Some(l) = &self.limiter {
                 l.wait().await;
             }
-            let mut req = self.client.request(
-                method.parse().unwrap_or(reqwest::Method::GET),
-                url.clone(),
-            );
+            let mut req = self.client.request(redirect.method(), url.clone());
             if let Some(h) = args["headers"].as_object() {
                 for (k, v) in h {
-                    if let Some(vs) = v.as_str() {
+                    if let Some(vs) = v.as_str().filter(|_| redirect.forward_header(k)) {
                         req = req.header(k, vs);
                     }
                 }
             }
             // Inject stored session cookies unless caller set Cookie.
-            let has_cookie = args["headers"].as_object().map(|h| {
+            let has_cookie = redirect.forward_header("cookie") && args["headers"].as_object().map(|h| {
                 h.keys().any(|k| k.eq_ignore_ascii_case("cookie"))
             }).unwrap_or(false);
             if !has_cookie {
-                if let Some(ck) = self
-                    .session
-                    .lock()
-                    .unwrap()
-                    .cookies
-                    .get(url.host_str().unwrap_or(""))
-                {
+                if let Some(ck) = redirect.stored_cookie(&url, &self.session.lock().unwrap()) {
                     req = req.header("cookie", ck);
                 }
             }
@@ -134,17 +138,17 @@ impl Tool for HttpTool {
                 req = req.body(b.clone());
             }
             let r = req.send().await.map_err(|e| ToolError::Sandbox(e.to_string()))?;
-            if !(300..400).contains(&r.status().as_u16()) || hops >= 6 {
+            if hops >= 5 {
                 break r;
             }
             let loc = r
                 .headers()
                 .get("location")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            let next = url
-                .join(loc)
-                .map_err(|e| ToolError::Sandbox(e.to_string()))?;
+                .and_then(|v| v.to_str().ok());
+            let Some(next) = redirect.next(r.status().as_u16(), &url, loc, &mut body)
+                .map_err(|e| ToolError::Sandbox(e.to_string()))? else {
+                break r;
+            };
             let nhost = next.host_str().unwrap_or("");
             if !self.allow.allows(nhost) {
                 return Err(ToolError::ScopeViolation(format!(
@@ -152,7 +156,6 @@ impl Tool for HttpTool {
                 )));
             }
             url = next;
-            body = None; // redirects replay as GET
             hops += 1;
         };
         let status = resp.status().as_u16();
@@ -162,11 +165,7 @@ impl Tool for HttpTool {
             .map(|(k, v)| (k.to_string(), json!(v.to_str().unwrap_or(""))))
             .collect::<serde_json::Map<_, _>>();
         let body = resp.text().await.unwrap_or_default();
-        let body = if body.len() > 64 * 1024 {
-            format!("{}…[truncated]", &body[..64 * 1024])
-        } else {
-            body
-        };
+        let body = truncate_output(body, 64 * 1024, "…[truncated]");
         out(json!({"status": status, "headers": headers, "body": body}))
     }
 }
@@ -1446,9 +1445,256 @@ impl BrowserSteerTool {
     }
 }
 
+// ---------- external tool wrappers (nmap / nuclei / sqlmap) ----------
+// Standard security tooling behind the same contract as everything else:
+// scope-checked target, argv-only invocation (no shell — nothing the model
+// writes can ever become a shell command), bounded runtime, capped output.
+// A missing binary degrades to a clean error, never a crash.
+
+const EXT_MAX_BYTES: usize = 24 * 1024;
+
+async fn run_ext(bin: &str, args: &[String], timeout_s: u64) -> Result<String, ToolError> {
+    let spawn = tokio::process::Command::new(bin)
+        .args(args)
+        .output();
+    let res = match tokio::time::timeout(std::time::Duration::from_secs(timeout_s), spawn).await {
+        Ok(r) => r,
+        Err(_) => return Err(ToolError::Timeout),
+    };
+    let out = res.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ToolError::Sandbox(format!("{bin} not installed — install it or use the native tools"))
+        } else {
+            ToolError::Net(format!("{bin} spawn failed: {e}"))
+        }
+    })?;
+    let mut s = String::from_utf8_lossy(&out.stdout).to_string();
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let tail: String = stderr.chars().take(400).collect();
+        s.push_str(&format!("\n[exit {:?}] {}", out.status.code(), tail));
+    }
+    Ok(truncate_output(s, EXT_MAX_BYTES, "\n...[output truncated]"))
+}
+
+fn valid_port_spec(p: &str) -> bool {
+    !p.is_empty()
+        && p.len() < 200
+        && p.chars()
+            .all(|c| c.is_ascii_digit() || c == ',' || c == '-')
+}
+
+fn valid_word_list(w: &str) -> bool {
+    !w.is_empty()
+        && w.len() < 200
+        && w.chars().all(|c| c.is_ascii_alphanumeric() || c == ',' || c == '-' || c == '_')
+}
+
+fn host_of(url: &str) -> Option<String> {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(String::from))
+}
+
+/// nmap service/version scan — beyond the native TCP-connect portscan:
+/// service banners, versions, script output.
+pub struct NmapScanTool {
+    pub allow: Allowlist,
+}
+
+#[async_trait::async_trait]
+impl Tool for NmapScanTool {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "nmap_scan",
+            "nmap service/version scan of an in-scope host (requires nmap installed). \
+             profile=fast: top ports + light version detection; deep: top-1000 + default scripts.",
+            json!({"type":"object","properties":{
+                "host":{"type":"string"},
+                "ports":{"type":"string","description":"nmap port spec e.g. 80,443,8000-8100 (optional)"},
+                "profile":{"type":"string","enum":["fast","deep"]}
+            },"required":["host"]}),
+            &["*"],
+        )
+    }
+    async fn call(&self, args: Value) -> Result<ToolOutput, ToolError> {
+        let host = arg_str(&args, "host")?;
+        if !self.allow.allows(host) {
+            return Err(ToolError::ScopeViolation(host.into()));
+        }
+        if host.chars().any(|c| !(c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == ':' || c == '/')) {
+            return Err(ToolError::Sandbox("invalid host characters".into()));
+        }
+        let deep = args["profile"].as_str() == Some("deep");
+        let mut argv: Vec<String> = vec!["-Pn".into(), "-n".into()];
+        if let Some(p) = args["ports"].as_str() {
+            if !valid_port_spec(p) {
+                return Err(ToolError::Sandbox("invalid ports spec".into()));
+            }
+            argv.push("-p".into());
+            argv.push(p.to_string());
+        } else if deep {
+            argv.push("--top-ports".into());
+            argv.push("1000".into());
+        } else {
+            argv.push("-F".into());
+        }
+        if deep {
+            argv.push("-sC".into());
+            argv.push("-sV".into());
+        } else {
+            argv.push("-sV".into());
+            argv.push("--version-light".into());
+        }
+        argv.push(host.to_string());
+        let s = run_ext("nmap", &argv, if deep { 300 } else { 120 }).await?;
+        let open: Vec<String> = s
+            .lines()
+            .filter(|l| l.contains("/tcp") && l.contains("open"))
+            .map(|l| l.trim().to_string())
+            .collect();
+        out(json!({"host": host, "open_services": open, "raw": s}))
+    }
+}
+
+/// nuclei template scan — hundreds of community vuln templates against
+/// one in-scope URL, results parsed into structured findings.
+pub struct NucleiScanTool {
+    pub allow: Allowlist,
+}
+
+#[async_trait::async_trait]
+impl Tool for NucleiScanTool {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "nuclei_scan",
+            "Run nuclei template scan against an in-scope URL (requires nuclei installed). \
+             Returns structured findings: template, severity, matcher.",
+            json!({"type":"object","properties":{
+                "url":{"type":"string"},
+                "severity":{"type":"string","description":"comma list e.g. high,critical (optional)"},
+                "tags":{"type":"string","description":"comma list e.g. cve,sqli (optional)"}
+            },"required":["url"]}),
+            &["solver", "discovery"],
+        )
+    }
+    async fn call(&self, args: Value) -> Result<ToolOutput, ToolError> {
+        let url = arg_str(&args, "url")?;
+        let host = host_of(url).ok_or_else(|| ToolError::Sandbox("invalid url".into()))?;
+        if !self.allow.allows(&host) {
+            return Err(ToolError::ScopeViolation(host));
+        }
+        let mut argv: Vec<String> = vec![
+            "-u".into(), url.to_string(),
+            "-jsonl".into(), "-silent".into(),
+            "-timeout".into(), "10".into(),
+            "-rl".into(), "50".into(),
+            "-no-color".into(),
+        ];
+        if let Some(sev) = args["severity"].as_str() {
+            if !valid_word_list(sev) {
+                return Err(ToolError::Sandbox("invalid severity list".into()));
+            }
+            argv.push("-severity".into());
+            argv.push(sev.to_string());
+        }
+        if let Some(tags) = args["tags"].as_str() {
+            if !valid_word_list(tags) {
+                return Err(ToolError::Sandbox("invalid tags list".into()));
+            }
+            argv.push("-tags".into());
+            argv.push(tags.to_string());
+        }
+        let s = run_ext("nuclei", &argv, 240).await?;
+        let mut findings = vec![];
+        for line in s.lines() {
+            if let Ok(v) = serde_json::from_str::<Value>(line) {
+                findings.push(json!({
+                    "template": v["template-id"].as_str().unwrap_or(""),
+                    "severity": v["info"]["severity"].as_str().unwrap_or(""),
+                    "name": v["info"]["name"].as_str().unwrap_or(""),
+                    "matched": v["matched-at"].as_str().unwrap_or(""),
+                    "matcher": v["matcher-name"].as_str().unwrap_or(""),
+                }));
+            }
+        }
+        out(json!({"url": url, "finding_count": findings.len(), "findings": findings}))
+    }
+}
+
+/// sqlmap confirmation pass — independent engine verification of a SQLi
+/// lead. Slow and noisy; bounded hard, meant as confirmation not discovery.
+pub struct SqlmapConfirmTool {
+    pub allow: Allowlist,
+}
+
+#[async_trait::async_trait]
+impl Tool for SqlmapConfirmTool {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "sqlmap_confirm",
+            "Confirm a SQLi lead with sqlmap against an in-scope GET-param URL (requires sqlmap). \
+             Independent-engine confirmation — strong evidence for the validator.",
+            json!({"type":"object","properties":{
+                "url":{"type":"string","description":"url with the injectable query param"},
+                "param":{"type":"string","description":"restrict testing to one param (optional)"}
+            },"required":["url"]}),
+            &["solver"],
+        )
+    }
+    async fn call(&self, args: Value) -> Result<ToolOutput, ToolError> {
+        let url = arg_str(&args, "url")?;
+        let host = host_of(url).ok_or_else(|| ToolError::Sandbox("invalid url".into()))?;
+        if !self.allow.allows(&host) {
+            return Err(ToolError::ScopeViolation(host));
+        }
+        let mut argv: Vec<String> = vec![
+            "-u".into(), url.to_string(),
+            "--batch".into(),
+            "--level".into(), "2".into(),
+            "--risk".into(), "1".into(),
+            "--smart".into(),
+            "-v".into(), "0".into(),
+            "--disable-color".into(),
+        ];
+        if let Some(p) = args["param"].as_str() {
+            if !valid_word_list(p) {
+                return Err(ToolError::Sandbox("invalid param".into()));
+            }
+            argv.push("-p".into());
+            argv.push(p.to_string());
+        }
+        let s = run_ext("sqlmap", &argv, 240).await?;
+        let vulnerable = s.contains("is vulnerable");
+        let evidence: Vec<String> = s
+            .lines()
+            .filter(|l| {
+                l.contains("is vulnerable")
+                    || l.contains("Type:")
+                    || l.contains("Payload:")
+                    || l.contains("injectable")
+            })
+            .map(|l| l.trim().to_string())
+            .take(20)
+            .collect();
+        out(json!({"url": url, "vulnerable": vulnerable, "evidence": evidence}))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::extract_input_value;
+    use super::{extract_input_value, truncate_output, EXT_MAX_BYTES};
+
+    #[test]
+    fn output_limits_respect_utf8_boundaries() {
+        for limit in [EXT_MAX_BYTES, 64 * 1024] {
+            let prefix = "a".repeat(limit - 1);
+            let output = format!("{prefix}é");
+            assert_eq!(truncate_output(output, limit, "[truncated]"), format!("{prefix}[truncated]"));
+            let exact = "a".repeat(limit);
+            assert_eq!(truncate_output(exact.clone(), limit, "[truncated]"), exact);
+        }
+    }
 
     #[test]
     fn csrf_token_extracted_both_attr_orders() {

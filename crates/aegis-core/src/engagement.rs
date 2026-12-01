@@ -7,7 +7,7 @@ use crate::prompts;
 use crate::runner::run_agent;
 use aegis_gateway::LlmProvider;
 use aegis_kg::KnowledgeGraph;
-use aegis_knowledge::selfop::SelfOp;
+use aegis_knowledge::selfop::{append_trajectory, shaped_reward, severity_weight, trajectory_path, SelfOp};
 use aegis_knowledge::PatternLibrary;
 use aegis_scope::Scope;
 use aegis_tools::{Spend, SpawnRequest, ToolRegistry};
@@ -411,11 +411,16 @@ pub async fn run_engagement(
         .find_map(|t| reqwest::Url::parse(&t.value).ok().and_then(|u| u.host_str().map(String::from)))
         .unwrap_or_default();
     let few_shot = ctx.patterns.lock().unwrap().few_shot_for(&target_host, 5);
-    // objective key -> selfop variant id, so verdicts can reward the
-    // prompt variant that produced them.
-    let variant_map = Arc::new(Mutex::new(std::collections::HashMap::<String, String>::new()));
+    // objective key -> (selfop variant id, class context), so verdicts can
+    // reward the prompt variant that produced them in the right context.
+    let variant_map = Arc::new(Mutex::new(std::collections::HashMap::<String, (String, String)>::new()));
     let mut handles = vec![];
+    let attempted_jobs = Arc::new(Mutex::new(HashSet::new()));
     let mut solver_runs = 0usize;
+    // Escalate-on-stuck (difficulty-aware routing): a solver that hits the
+    // turn cap without ever submitting gets one retry on the role's
+    // escalate_to model, when models.yaml configures one.
+    let esc_solver = provider_for("solver:escalated");
     // Param-less sweeps: info disclosure + CORS on every endpoint.
     let mut sweep_jobs: Vec<(String, FindingClass)> = vec![];
     if ctx.sweeps {
@@ -483,13 +488,14 @@ pub async fn run_engagement(
             if !hint_block.is_empty() {
                 objective.push_str(&format!("\nVerified patterns from past engagements:\n{hint_block}"));
             }
-            let variant = ctx.selfop.lock().unwrap().pick().map(|v| (v.id.clone(), v.hint.clone()));
+            let class_ctx = format!("{class:?}").to_lowercase();
+            let variant = ctx.selfop.lock().unwrap().pick_ctx(&class_ctx);
             let mut sys_extra = String::new();
             if let Some((vid, hint)) = variant {
                 variant_map
                     .lock()
                     .unwrap()
-                    .insert(format!("{}|{}|{:?}", task.url, param.name, class), vid);
+                    .insert(format!("{}|{}|{:?}", task.url, param.name, class), (vid, class_ctx.clone()));
                 if !hint.is_empty() {
                     sys_extra = format!("\n\nStrategy hint (self-evolved): {hint}");
                 }
@@ -503,9 +509,20 @@ pub async fn run_engagement(
             let tdir = ctx.traces_dir.clone();
             let policy = ctx.policy.clone();
             let route_for_task = route_key.clone();
+            let esc = esc_solver.clone();
+            let attempted = attempted_jobs.clone();
+            let coverage_key = crate::variant::seen_key(*class, &task.url, &param.name);
             handles.push(tokio::spawn(async move {
                 let _p = permit.acquire().await.unwrap();
-                let r = run_agent(provider, &reg, "solver", sys, objective, turns, spend, price, policy.as_deref()).await;
+                let mut r = run_agent(provider, &reg, "solver", sys.clone(), objective.clone(), turns, spend.clone(), price, policy.as_deref()).await;
+                attempted.lock().unwrap().insert(coverage_key);
+                let stuck = matches!(&r, Ok(o) if o.finished_reason == "max_turns" && !o.saw_submit);
+                if stuck {
+                    if let Some(escp) = esc {
+                        info!("solver exhausted turn cap without submitting — escalating to stronger model");
+                        r = run_agent(escp, &reg, "solver", sys, objective, turns, spend, price, policy.as_deref()).await;
+                    }
+                }
                 if let Ok(o) = &r {
                     let tid = Uuid::new_v4();
                     let _ = std::fs::write(
@@ -618,7 +635,7 @@ pub async fn run_engagement(
             tx: mpsc::Sender<(Finding, Verdict)>,
             critic: Option<Arc<dyn LlmProvider>>,
             patterns: Arc<Mutex<PatternLibrary>>,
-            variant_map: Arc<Mutex<std::collections::HashMap<String, String>>>,
+            variant_map: Arc<Mutex<std::collections::HashMap<String, (String, String)>>>,
             selfop: Arc<Mutex<SelfOp>>,
             cand: Arc<Mutex<usize>>,
             pfk: Arc<Mutex<usize>>,
@@ -766,19 +783,52 @@ pub async fn run_engagement(
                                 &format!("{}{}?{}=", host, path, param),
                                 reproduction,
                             );
-                            if let Some(vid) = variant_map.lock().unwrap()
+                            if let Some((vid, cctx)) = variant_map.lock().unwrap()
                                 .get(&format!("{}|{}|{:?}", f.evidence["url"].as_str().unwrap_or(""), param, f.class))
                                 .cloned()
                             {
-                                selfop.lock().unwrap().record(&vid, true);
+                                let w = severity_weight(&format!("{:?}", f.severity));
+                                let r = shaped_reward(true, false, w);
+                                selfop.lock().unwrap().record_ctx(&cctx, &vid, r);
+                                let _ = append_trajectory(
+                                    &trajectory_path(),
+                                    &serde_json::json!({
+                                        "context": cctx,
+                                        "action": vid,
+                                        "reward": r,
+                                        "verified": true,
+                                        "class": format!("{:?}", f.class),
+                                        "url": f.evidence["url"].as_str().unwrap_or(""),
+                                        "ts": std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.as_secs())
+                                            .unwrap_or(0),
+                                    }),
+                                );
                             }
                         }
                         Verdict::Rejected { reason } => {
-                            if let Some(vid) = variant_map.lock().unwrap()
+                            if let Some((vid, cctx)) = variant_map.lock().unwrap()
                                 .get(&format!("{}|{}|{:?}", f.evidence["url"].as_str().unwrap_or(""), f.evidence["param"].as_str().unwrap_or(""), f.class))
                                 .cloned()
                             {
-                                selfop.lock().unwrap().record(&vid, false);
+                                let r = shaped_reward(false, true, 0.0);
+                                selfop.lock().unwrap().record_ctx(&cctx, &vid, r);
+                                let _ = append_trajectory(
+                                    &trajectory_path(),
+                                    &serde_json::json!({
+                                        "context": cctx,
+                                        "action": vid,
+                                        "reward": r,
+                                        "verified": false,
+                                        "class": format!("{:?}", f.class),
+                                        "url": f.evidence["url"].as_str().unwrap_or(""),
+                                        "ts": std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.as_secs())
+                                            .unwrap_or(0),
+                                    }),
+                                );
                             }
                             info!(title=%f.title,%reason,"finding rejected");
                             *rej.lock().unwrap() += 1;
@@ -809,7 +859,7 @@ pub async fn run_engagement(
                            tx: &mpsc::Sender<(Finding, Verdict)>,
                            critic: &Option<Arc<dyn LlmProvider>>,
                            patterns: &Arc<Mutex<PatternLibrary>>,
-                           vmap: &Arc<Mutex<std::collections::HashMap<String, String>>>,
+                           vmap: &Arc<Mutex<std::collections::HashMap<String, (String, String)>>>,
                            sop: &Arc<Mutex<SelfOp>>,
                            cand: &Arc<Mutex<usize>>,
                            pfk: &Arc<Mutex<usize>>,
@@ -1025,11 +1075,38 @@ pub async fn run_engagement(
             }
         }
     }
+    // T8 formal state encoding: escalation solvers get the structured
+    // KG-derived digest — verified ledger, coverage matrix, frontier —
+    // so they chain on what is known instead of re-deriving transcripts.
+    let (state_block, state_report) = {
+        let tested: std::collections::HashSet<String> = jobs
+            .iter()
+            .map(|(t, p, c)| crate::variant::seen_key(*c, &t.url, &p.name))
+            .collect();
+        let snap = verified_so_far.lock().unwrap().clone();
+        let v: Vec<(FindingClass, String, String, String)> = snap
+            .iter()
+            .map(|(f, _)| {
+                (
+                    f.class,
+                    f.evidence["url"].as_str().unwrap_or("").to_string(),
+                    f.evidence["param"].as_str().unwrap_or("").to_string(),
+                    format!("{:?}", f.severity).to_lowercase(),
+                )
+            })
+            .collect();
+        let kg = ctx.kg.lock().unwrap();
+        let solver_state = crate::state::encode_state(&kg, &tested, &v, 10);
+        let report_state = crate::state::encode_state(&kg, &attempted_jobs.lock().unwrap(), &v, 10);
+        (crate::state::render_for_solver(&solver_state), crate::state::render(&report_state))
+    };
     for objective in follow_ups.iter().take(4) {
         if solver_runs >= ctx.budget.max_agents || ctx.budget.exhausted() {
             break;
         }
-        let Some(provider) = provider_for("solver") else { break };
+        // Milestone/post-exploitation objectives are the hardest reasoning
+        // work — route them to the escalation model when one is configured.
+        let Some(provider) = provider_for("solver:escalated").or_else(|| provider_for("solver")) else { break };
         let reg = ctx.registry.clone();
         let sys = prompts::solver_system(&ctx.scope);
         let spend = ctx.spend.clone();
@@ -1037,16 +1114,77 @@ pub async fn run_engagement(
         let tdir = ctx.traces_dir.clone();
         escalation_runs += 1;
         solver_runs += 1;
-        if let Ok(o) = run_agent(provider, &reg, "solver", sys, objective.clone(), ctx.solver_turns, spend, price, ctx.policy.as_deref()).await {
+        let objective_with_state = format!("{objective}\n\n{state_block}");
+        if let Ok(o) = run_agent(provider, &reg, "solver", sys, objective_with_state, ctx.solver_turns, spend, price, ctx.policy.as_deref()).await {
             let _ = std::fs::write(
                 tdir.join(format!("solver-escalation-{}.jsonl", Uuid::new_v4())),
                 o.transcript.iter().map(|m| serde_json::to_string(m).unwrap_or_default()).collect::<Vec<_>>().join("\n"),
             );
         }
     }
+
+    // --- Wave 3b: variant analysis (Big Sleep/AFuzz) — a verified finding's
+    // root cause is hypothesized against sibling endpoints sharing the same
+    // input pattern. Scenario tags dedup root-cause investigations; route
+    // keys dedup work already done in the main wave.
+    let mut variant_runs = 0usize;
+    {
+        let verified_snapshot = verified_so_far.lock().unwrap().clone();
+        if !verified_snapshot.is_empty() {
+            let mut scenario_seen = std::collections::HashSet::new();
+            let mut tested: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for (task, param, class) in &jobs {
+                tested.insert(crate::variant::seen_key(*class, &task.url, &param.name));
+            }
+            let analyst = provider_for("critic");
+            let mut variant_objectives: Vec<String> = vec![];
+            for (f, _) in &verified_snapshot {
+                if !scenario_seen.insert(crate::variant::scenario_tag(f)) {
+                    continue; // this root-cause pattern is already investigated
+                }
+                let url = f.evidence["url"].as_str().unwrap_or("");
+                let param = f.evidence["param"].as_str().unwrap_or("");
+                let siblings = {
+                    let kg = ctx.kg.lock().unwrap();
+                    crate::variant::sibling_targets(&kg, url, param)
+                };
+                if siblings.is_empty() {
+                    continue;
+                }
+                let root = crate::variant::root_cause(analyst.clone(), f).await;
+                for (surl, sparam) in siblings {
+                    if tested.contains(&crate::variant::seen_key(f.class, &surl, &sparam)) {
+                        continue;
+                    }
+                    variant_objectives.push(crate::variant::variant_objective(&root, f, &surl, &sparam));
+                }
+            }
+            for objective in variant_objectives.iter().take(6) {
+                if solver_runs >= ctx.budget.max_agents || ctx.budget.exhausted() {
+                    break;
+                }
+                let Some(provider) = provider_for("solver") else { break };
+                let reg = ctx.registry.clone();
+                let sys = prompts::solver_system(&ctx.scope);
+                let spend = ctx.spend.clone();
+                let price = ctx.prices.get("solver").copied();
+                let tdir = ctx.traces_dir.clone();
+                escalation_runs += 1;
+                variant_runs += 1;
+                solver_runs += 1;
+                if let Ok(o) = run_agent(provider, &reg, "solver", sys, objective.clone(), ctx.solver_turns, spend, price, ctx.policy.as_deref()).await {
+                    let _ = std::fs::write(
+                        tdir.join(format!("solver-variant-{}.jsonl", Uuid::new_v4())),
+                        o.transcript.iter().map(|m| serde_json::to_string(m).unwrap_or_default()).collect::<Vec<_>>().join("\n"),
+                    );
+                }
+            }
+        }
+    }
     jlog(&journal, serde_json::json!({
         "event":"done","solver_runs":solver_runs,"errors":solver_errors,
-        "escalations":escalation_runs,"rejected":*rejected.lock().unwrap()
+        "escalations":escalation_runs,"variant_runs":variant_runs,
+        "rejected":*rejected.lock().unwrap()
     }));
 
     // Grace window for escalated findings to reach the validators.
@@ -1054,6 +1192,9 @@ pub async fn run_engagement(
     let _ = stop_tx.send(());
     let _ = intake.await;
     let verified = collect.await.unwrap_or_default();
+    if let Err(e) = std::fs::write(ctx.traces_dir.join("pre_escalation_coverage.txt"), state_report) {
+        tracing::warn!(error = %e, "could not save engagement coverage report");
+    }
     let rejected = *rejected.lock().unwrap();
     let rejected_list_out: Vec<(String, String)> =
         rejected_list.lock().unwrap().iter().cloned().collect();

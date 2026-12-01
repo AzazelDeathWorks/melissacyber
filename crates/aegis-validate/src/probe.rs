@@ -2,10 +2,40 @@
 //! GET/POST/…, manual redirect following through the scope allowlist
 //! (a 302 off-target must NOT be followed silently).
 
+use aegis_sandbox::redirect::Redirect;
 use aegis_sandbox::{Allowlist, RateLimiter, SessionStore};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+#[derive(Default, Clone, Copy)]
+pub struct RetestProbes {
+    pub completed: bool,
+    pub failed: bool,
+}
+
+tokio::task_local! {
+    static RETEST_PROBES: Cell<RetestProbes>;
+}
+
+pub async fn observe_retest<T>(retest: impl std::future::Future<Output = T>) -> (T, RetestProbes) {
+    RETEST_PROBES.scope(Cell::new(RetestProbes::default()), async {
+        let verdict = retest.await;
+        (verdict, RETEST_PROBES.with(Cell::get))
+    }).await
+}
+
+fn record_probe(result: &anyhow::Result<ProbeResponse>) {
+    let _ = RETEST_PROBES.try_with(|state| {
+        let mut probes = state.get();
+        match result {
+            Ok(r) if r.status < 500 => probes.completed = true,
+            _ => probes.failed = true,
+        }
+        state.set(probes);
+    });
+}
 
 #[derive(Debug, Clone)]
 pub struct ProbeResponse {
@@ -91,6 +121,19 @@ impl ProbeClient {
         headers: &[(String, String)],
         body: Option<String>,
     ) -> anyhow::Result<ProbeResponse> {
+        let result = self.send_nofollow_inner(method, url, params, headers, body).await;
+        record_probe(&result);
+        result
+    }
+
+    async fn send_nofollow_inner(
+        &self,
+        method: &str,
+        url: &str,
+        params: &HashMap<String, String>,
+        headers: &[(String, String)],
+        body: Option<String>,
+    ) -> anyhow::Result<ProbeResponse> {
         let url = reqwest::Url::parse(url)?;
         let host = url.host_str().unwrap_or("").to_string();
         if !self.allow.allows(&host) {
@@ -119,7 +162,7 @@ impl ProbeClient {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
             .collect();
-        let body = resp.text().await.unwrap_or_default();
+        let body = resp.text().await?;
         Ok(ProbeResponse {
             status,
             body,
@@ -138,7 +181,22 @@ impl ProbeClient {
         headers: &[(String, String)],
         body: Option<String>,
     ) -> anyhow::Result<ProbeResponse> {
+        let result = self.send_inner(method, url, params, headers, body).await;
+        record_probe(&result);
+        result
+    }
+
+    async fn send_inner(
+        &self,
+        method: &str,
+        url: &str,
+        params: &HashMap<String, String>,
+        headers: &[(String, String)],
+        body: Option<String>,
+    ) -> anyhow::Result<ProbeResponse> {
         let mut url = reqwest::Url::parse(url)?;
+        let mut redirect = Redirect::new(method);
+        let mut body = body;
         let mut first = true;
         for hop in 0..6 {
             let host = url.host_str().unwrap_or("").to_string();
@@ -148,37 +206,32 @@ impl ProbeClient {
             if let Some(l) = &self.limiter {
                 l.wait().await;
             }
-            let m: reqwest::Method = if first {
-                method.parse().unwrap_or(reqwest::Method::GET)
-            } else {
-                reqwest::Method::GET // redirect follows are GET
-            };
             let start = Instant::now();
-            let mut req = self.client.request(m, url.clone());
+            let mut req = self.client.request(redirect.method(), url.clone());
             if first && !params.is_empty() {
                 req = req.query(params);
             }
             for (k, v) in headers {
-                req = req.header(k.as_str(), v.as_str());
+                if redirect.forward_header(k) {
+                    req = req.header(k.as_str(), v.as_str());
+                }
             }
             // Post-auth replay: inject stored session cookies when the
             // evidence did not set its own Cookie header.
-            let has_cookie = headers
+            let has_cookie = redirect.forward_header("cookie") && headers
                 .iter()
                 .any(|(k, _)| k.eq_ignore_ascii_case("cookie"));
             if !has_cookie {
                 if let Some(ck) = self
                     .session
                     .as_ref()
-                    .and_then(|s| s.lock().unwrap().cookies.get(&host).cloned())
+                    .and_then(|s| redirect.stored_cookie(&url, &s.lock().unwrap()).map(str::to_owned))
                 {
                     req = req.header("cookie", ck);
                 }
             }
-            if first {
-                if let Some(b) = &body {
-                    req = req.body(b.clone());
-                }
+            if let Some(b) = &body {
+                req = req.body(b.clone());
             }
             let resp = req.send().await?;
             let status = resp.status().as_u16();
@@ -187,18 +240,18 @@ impl ProbeClient {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
                 .collect();
-            if (300..400).contains(&status) && hop < 5 {
-                if let Some(loc) = resp
+            if hop < 5 {
+                let loc = resp
                     .headers()
                     .get(reqwest::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                {
-                    url = url.join(loc)?;
+                    .and_then(|v| v.to_str().ok());
+                if let Some(next) = redirect.next(status, &url, loc, &mut body)? {
+                    url = next;
                     first = false;
                     continue;
                 }
             }
-            let body = resp.text().await.unwrap_or_default();
+            let body = resp.text().await?;
             return Ok(ProbeResponse {
                 status,
                 body,

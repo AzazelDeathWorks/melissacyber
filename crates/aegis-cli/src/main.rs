@@ -55,6 +55,10 @@ enum Cmd {
         /// Deep-mode fuzz command template; '@@' is replaced by each input.
         #[arg(long)]
         fuzz_cmd: Option<String>,
+        /// Operator patch command for blue/purple mode: applied before the
+        /// validator re-test that verifies the fix (T11).
+        #[arg(long)]
+        patch_cmd: Option<String>,
         /// Use the scripted mock provider (tests / demos, no API key).
         #[arg(long)]
         mock: bool,
@@ -101,8 +105,9 @@ enum Cmd {
         #[arg(long)]
         token: Option<String>,
     },
-    /// Run as a distributed worker (Faz 3).
+    /// Poll as a distributed worker; jobs are refused until policy enforcement is wired.
     Worker {
+        /// Controller base URL. Set AEGIS_CONTROLLER_TOKEN for bearer authentication.
         #[arg(long)]
         controller: Option<String>,
     },
@@ -134,6 +139,21 @@ enum Cmd {
     Arena {
         #[arg(long)]
         rounds: usize,
+        /// Live lab target URL — attacks are replayed over HTTP and judged
+        /// by the semantic state-diff oracle instead of the stand-in.
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// Show what the RLVR policy has learned (best strategy per class).
+    Policy,
+    /// Static sink scan of a source tree (T3 program analysis); with
+    /// --harness also writes fuzz harness templates for supported sinks.
+    PwnScan {
+        /// Source directory to scan.
+        dir: std::path::PathBuf,
+        /// Write harness templates next to the scan report.
+        #[arg(long)]
+        harness: bool,
     },
     /// Delta retest on change (CI).
     Watch {
@@ -186,6 +206,7 @@ async fn main() -> anyhow::Result<()> {
             artifacts_dir,
             samples,
             fuzz_cmd,
+            patch_cmd,
             timeout_secs,
             resume,
         } => {
@@ -202,6 +223,7 @@ async fn main() -> anyhow::Result<()> {
                 artifacts_dir,
                 samples,
                 fuzz_cmd,
+                patch_cmd,
                 timeout_secs,
                 resume,
             })
@@ -238,7 +260,29 @@ async fn main() -> anyhow::Result<()> {
                 println!("imported {} step(s) -> {}", doc["steps"].as_array().map(|s| s.len()).unwrap_or(0), out.display());
             }
         },
-        Cmd::Arena { rounds } => run_pipeline::arena(rounds).await?,
+        Cmd::Arena { rounds, target } => run_pipeline::arena(rounds, target).await?,
+        Cmd::PwnScan { dir, harness } => {
+            let hits = aegis_pwn::scan_tree(&dir);
+            println!("{}", aegis_pwn::summarize(&hits));
+            if harness {
+                let mut written = 0;
+                for h in &hits {
+                    if let Some(t) = aegis_pwn::harness_for(h) {
+                        let out = dir.join(format!("aegis_{}", t.filename));
+                        std::fs::write(&out, &t.source)?;
+                        println!("harness -> {} (todo: {})", out.display(), t.todo);
+                        written += 1;
+                    }
+                }
+                if written == 0 {
+                    println!("no harnessable sinks (rust/c/cpp memory or format-string sinks)");
+                }
+            }
+        }
+        Cmd::Policy => {
+            let sop = aegis_knowledge::selfop::SelfOp::load(&aegis_knowledge::selfop::default_path());
+            print!("{}", sop.policy_report());
+        }
         Cmd::Watch { repo } => {
             println!("watch {repo:?} — delta retest on change (Faz 3)");
         }

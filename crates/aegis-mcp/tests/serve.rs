@@ -33,7 +33,7 @@ async fn mcp_and_worker_queue_roundtrip() {
         oob,
         oob_base: "http://127.0.0.1:9".into(),
         jobs: Mutex::new(Default::default()),
-        results: Mutex::new(vec![]),
+        results: Mutex::default(),
         token: None,
     });
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -68,7 +68,8 @@ async fn mcp_and_worker_queue_roundtrip() {
     b.exec(&h, &[&format!("curl -s -X POST http://{addr}/jobs -d '{}'", job.to_string().replace('\'',"'\\''"))]).await.unwrap();
     let got = b.exec(&h, &[&format!("curl -s http://{addr}/jobs")]).await.unwrap();
     assert!(got.contains("test task"));
-    b.exec(&h, &[&format!("curl -s -X POST http://{addr}/results -d '{{\"status\":\"done\"}}'")]).await.unwrap();
+    let outcome = serde_json::json!({"status":"done","result_id":uuid::Uuid::new_v4()});
+    b.exec(&h, &[&format!("curl -s -X POST http://{addr}/results -d '{outcome}'")]).await.unwrap();
     let results = b.exec(&h, &[&format!("curl -s http://{addr}/results/list")]).await.unwrap();
     assert!(results.contains("done"));
 }

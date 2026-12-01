@@ -24,6 +24,7 @@ aegis serve --mcp                # expose the harness to other agents
 ## Why it exists
 
 - **Zero false positives**: findings are verified by non-AI validators (canary tokens, OOB interaction, replay) — the XBOW standard, open-sourced.
+- **Learns across engagements (RLVR)**: the deterministic validator doubles as a verifiable reward. Solver strategy selection is a contextual bandit — per finding-class shaped rewards (severity-weighted), persisted across runs, with trajectories logged for offline training. `aegis policy` shows what the harness has learned.
 - **Scope is a network rule, not a prompt**: a default-deny egress proxy enforces your scope at the packet layer.
 - **Closed red↔blue loop**: attack → patch → retest → detection rule → replay. Nobody else ships this.
 - **Probabilistic attack graph**: the coordinator picks moves by expected utility over a DAG of attack steps, with auditable symbolic paths.

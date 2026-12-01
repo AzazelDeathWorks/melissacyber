@@ -16,8 +16,10 @@ pub mod prompts;
 pub mod runner;
 pub mod search;
 pub mod spec_loader;
+pub mod state;
+pub mod variant;
 
-pub use arena::{apply, append_trace, judge, rule_matches, ArenaScore, ArenaTrace};
+pub use arena::{apply, append_trace, judge, rule_from_attack, rule_matches, ArenaScore, ArenaTrace};
 pub use agent::{Agent, AgentId, AgentKind, AgentSpec, AgentState};
 pub use budget::Budget;
 pub use coordinator::{Coordinator, EndpointTask};

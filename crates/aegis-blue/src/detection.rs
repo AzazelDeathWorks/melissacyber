@@ -1,8 +1,13 @@
-//! Deterministic detection engineering: verified finding -> Sigma rule.
-//! No LLM in the loop — a rule is correct by construction or it isn't
-//! generated at all.
+//! Detection artifacts and their offline validation against recorded HTTP.
+//! Sigma uses the raw request target, path and query (`cs-uri`, `cs-uri-stem`,
+//! `cs-uri-query`), plus optional `cs-method`, `cs-body` and `http-header-*`.
+//! Suricata uses the raw URI, method or request body in a client-to-server HTTP
+//! transaction. This is not packet reassembly or validation of a deployed SIEM.
 
+pub use crate::detection_engine::RecordedRequest;
+use crate::detection_engine::{sigma_matches, suricata_matches};
 use aegis_validate::{Finding, FindingClass};
+use anyhow::{anyhow, bail, ensure, Result};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -14,7 +19,6 @@ pub enum RuleFormat {
     Yara,
 }
 
-/// TTP -> MITRE ATT&CK mapped detection artifact.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DetectionRule {
     pub id: Uuid,
@@ -26,59 +30,185 @@ pub struct DetectionRule {
 
 fn technique(class: FindingClass) -> &'static str {
     match class {
-        FindingClass::Sqli | FindingClass::Nosqli => "attack.t1190", // Exploit Public-Facing App
-        FindingClass::CmdInjection | FindingClass::Ssti => "attack.t1059", // Command & Scripting
-        FindingClass::Xss => "attack.t1189", // Drive-by Compromise
-        FindingClass::Ssrf => "attack.t1090", // Proxy
-        FindingClass::FilePath => "attack.t1083", // File & Directory Discovery
+        FindingClass::Sqli | FindingClass::Nosqli => "attack.t1190",
+        FindingClass::CmdInjection | FindingClass::Ssti => "attack.t1059",
+        FindingClass::Xss => "attack.t1189",
+        FindingClass::Ssrf => "attack.t1090",
+        FindingClass::FilePath => "attack.t1083",
         _ => "attack.t1190",
     }
 }
 
-/// Build a Sigma webserver-log rule matching the attack's request shape.
-pub fn sigma_for(f: &Finding) -> DetectionRule {
-    let url = f.evidence["url"].as_str().unwrap_or("");
-    let param = f.evidence["param"].as_str().unwrap_or("");
-    let path = reqwest::Url::parse(url)
-        .map(|u| u.path().to_string())
-        .unwrap_or_else(|_| url.to_string());
-    let class = format!("{:?}", f.class).to_lowercase();
-    let attck = vec![technique(f.class).to_string()];
-    let content = format!(
-        "title: melissacyber {class} on {path}\n\
-         id: {id}\n\
-         status: experimental\n\
-         description: Auto-generated from verified finding — {title}\n\
-         logsource:\n  category: webserver\n\
-         detection:\n  selection:\n    cs-uri|contains: '{path}'\n    cs-uri-query|contains: '{param}'\n  condition: selection\n\
-         level: high\n\
-         tags:\n  - {tech}\n",
-        class = class,
-        path = path,
-        id = Uuid::new_v4(),
-        title = f.title,
-        param = param,
-        tech = attck[0],
+pub(crate) fn with_recorded_request<T>(
+    f: &Finding,
+    evaluate: impl FnOnce(&RecordedRequest<'_>) -> Result<T>,
+) -> Result<T> {
+    let e = &f.evidence;
+    let request = &e["request"];
+    let source = request["url"]
+        .as_str()
+        .or_else(|| e["url"].as_str())
+        .ok_or_else(|| anyhow!("no recorded HTTP URL"))?;
+    let url = reqwest::Url::parse(source)?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.host().is_some()
+            && url.fragment().is_none()
+            && source.bytes().all(|b| b.is_ascii_graphic() && b != b'\\'),
+        "URL is not an unambiguous recorded HTTP target"
     );
-    DetectionRule {
-        id: Uuid::new_v4(),
-        finding_id: f.id,
-        format: RuleFormat::Sigma,
-        attck,
-        content,
+    let (_, authority_and_target) = source
+        .split_once("://")
+        .ok_or_else(|| anyhow!("missing URL authority"))?;
+    let suffix = authority_and_target
+        .find(['/', '?'])
+        .map_or("", |i| &authority_and_target[i..]);
+    let target = if suffix.starts_with('/') {
+        suffix.into()
+    } else {
+        format!("/{suffix}")
+    };
+    if let Some(params) = request["params"].as_object() {
+        ensure!(
+            params.iter().all(|(name, value)| {
+                let mut found = url.query_pairs().filter(|(key, _)| key == name);
+                found
+                    .next()
+                    .is_some_and(|(_, recorded)| value.as_str() == Some(recorded.as_ref()))
+                    && found.next().is_none()
+            }),
+            "request parameter overrides are not reflected in the recorded URL"
+        );
     }
+    let headers = request["headers"]
+        .as_object()
+        .or_else(|| e["headers"].as_object())
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| Some((k.as_str(), v.as_str()?)))
+        .collect::<Vec<_>>();
+    evaluate(&RecordedRequest {
+        method: request["method"].as_str().or_else(|| e["method"].as_str()),
+        target: &target,
+        headers: &headers,
+        body: request["body"].as_str().or_else(|| e["body"].as_str()),
+    })
 }
 
-/// Evaluate the generated rule against a request (url) — the replay
-/// matcher. Returns true when the rule would fire.
-pub fn sigma_matches(rule: &DetectionRule, request_url: &str) -> bool {
-    // Parse the two `|contains` patterns out of the rule body — the same
-    // semantics the Sigma spec defines.
-    let patterns: Vec<&str> = rule
-        .content
-        .lines()
-        .filter(|l| l.contains("|contains:"))
-        .filter_map(|l| l.split("'").nth(1))
-        .collect();
-    !patterns.is_empty() && patterns.iter().all(|p| request_url.contains(p))
+fn query_signature(f: &Finding, request: &RecordedRequest<'_>) -> Result<(String, bool)> {
+    let param = f.evidence["param"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("no recorded query parameter name"))?;
+    let payload = f.evidence["payload"]
+        .as_str()
+        .filter(|s| s.len() >= 3)
+        .ok_or_else(|| anyhow!("no recorded payload signature; refusing an endpoint-only rule"))?;
+    let mut encoder = reqwest::Url::parse("http://fixture.invalid/").expect("valid base URL");
+    for (index, pair) in request.query().unwrap_or_default().split('&').enumerate() {
+        encoder.set_query(Some(pair));
+        if encoder
+            .query_pairs()
+            .any(|(k, v)| k == param && v == payload)
+        {
+            return Ok((pair.into(), index == 0));
+        }
+    }
+    encoder.set_query(None);
+    encoder.query_pairs_mut().append_pair(param, payload);
+    Ok((encoder.query().unwrap_or_default().into(), true))
+}
+
+fn sigma_escape(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('*', "\\*")
+        .replace('?', "\\?")
+}
+
+pub fn sigma_for(f: &Finding) -> Result<DetectionRule> {
+    with_recorded_request(f, |request| {
+        let id = Uuid::new_v4();
+        let attck = vec![technique(f.class).to_string()];
+        let (signature, first) = query_signature(f, request)?;
+        let (query_field, signature) = if first {
+            ("cs-uri-query|startswith", signature)
+        } else {
+            ("cs-uri-query|contains", format!("&{signature}"))
+        };
+        let content = serde_yaml::to_string(&serde_json::json!({
+            "title": format!("melissacyber {:?} on {}", f.class, request.path()),
+            "id": id,
+            "status": "experimental",
+            "description": format!("Auto-generated from verified finding — {}", f.title),
+            "logsource": {"category": "webserver"},
+            "detection": {
+                "selection": {
+                    "cs-uri-stem": sigma_escape(request.path()),
+                    (query_field): sigma_escape(&signature)
+                },
+                "condition": "selection"
+            },
+            "level": "high",
+            "tags": attck
+        }))?;
+        Ok(DetectionRule {
+            id,
+            finding_id: f.id,
+            format: RuleFormat::Sigma,
+            attck,
+            content,
+        })
+    })
+}
+
+fn hex_content(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn suricata_for(f: &Finding) -> Result<DetectionRule> {
+    with_recorded_request(f, |request| {
+        let (signature, first) = query_signature(f, request)?;
+        let uri_prefix = format!("{}?", request.path());
+        let contents = if first {
+            let needle = hex_content(&format!("{uri_prefix}{signature}"));
+            format!("content:\"|{needle}|\"; startswith;")
+        } else {
+            let path = hex_content(&uri_prefix);
+            let needle = hex_content(&format!("&{signature}"));
+            format!("content:\"|{path}|\"; startswith; content:\"|{needle}|\";")
+        };
+        let sid = 8_000_000 + (f.id.as_u128() % 999_999) as u32;
+        let content = format!(
+            "alert http any any -> any any (msg:\"melissacyber finding\"; flow:established,to_server; http.uri.raw; {contents} sid:{sid}; rev:1;)"
+        );
+        Ok(DetectionRule {
+            id: Uuid::new_v4(),
+            finding_id: f.id,
+            format: RuleFormat::Suricata,
+            attck: vec![technique(f.class).to_string()],
+            content,
+        })
+    })
+}
+
+/// Evaluate a rule against request evidence without sending network traffic.
+pub fn evaluate_rule(rule: &DetectionRule, request: &RecordedRequest<'_>) -> Result<bool> {
+    ensure!(
+        request.target.starts_with('/')
+            && request
+                .target
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && b != b'#'),
+        "expected an origin-form HTTP request target"
+    );
+    match rule.format {
+        RuleFormat::Sigma => sigma_matches(&rule.content, request),
+        RuleFormat::Suricata => suricata_matches(&rule.content, request),
+        RuleFormat::Yara => bail!("Yara is not an HTTP detection format"),
+    }
 }

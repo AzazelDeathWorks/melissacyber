@@ -3,16 +3,24 @@
 //!   aegis_scope_check  {host}          -> in/out of scope
 //!   aegis_oob          {action,token}  -> mint callback URL / fetch hits
 //!   aegis_validate     {class,title,evidence} -> runs the deterministic validator
+//!
+//! Workers POST outcomes with a UUID `result_id` for retry deduplication.
+//! If it is omitted, the server assigns a new UUID. Consumers GET /results,
+//! process each ID idempotently, then POST /results/ack with a JSON array of IDs.
+//! GET /results/list is also non-destructive. Receipts for recently acknowledged
+//! IDs are kept in memory to suppress late worker retries.
 
 use aegis_sandbox::{Allowlist, OobStore};
 use aegis_validate::{Finding, FindingClass, Severity, ValidatorRegistry, Verdict};
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
+use tokio::time::{timeout_at, Duration, Instant};
 use tracing::info;
+use uuid::Uuid;
 
 pub struct McpState {
     pub allow: Allowlist,
@@ -21,9 +29,32 @@ pub struct McpState {
     pub oob_base: String,
     /// Distributed worker queue: jobs deque'd by `aegis worker`.
     pub jobs: Mutex<VecDeque<Value>>,
-    pub results: Mutex<Vec<Value>>,
+    pub results: Mutex<ResultStore>,
     /// Bearer token required on non-local binds (None = loopback only).
     pub token: Option<String>,
+}
+
+#[derive(Default)]
+pub struct ResultStore {
+    pending: Vec<(Uuid, Value)>,
+    acknowledged: VecDeque<Uuid>,
+}
+
+impl ResultStore {
+    fn acknowledge(&mut self, ids: &HashSet<Uuid>) -> usize {
+        let before = self.pending.len();
+        self.pending.retain(|(id, _)| {
+            if !ids.contains(id) {
+                return true;
+            }
+            if self.acknowledged.len() == MAX_RESULT_RECEIPTS {
+                self.acknowledged.pop_front();
+            }
+            self.acknowledged.push_back(*id);
+            false
+        });
+        before - self.pending.len()
+    }
 }
 
 fn tool_list() -> Value {
@@ -109,115 +140,334 @@ async fn handle_rpc(st: &McpState, req: &Value) -> Value {
 
 /// Read one HTTP request: headers until \r\n\r\n, then body per
 /// Content-Length (loop — a single 64KB read silently truncated bodies).
-async fn read_http(
-    sock: &mut tokio::net::TcpStream,
-) -> Option<(String, Vec<(String, String)>, String)> {
-    let mut data = Vec::new();
-    let mut buf = [0u8; 8192];
-    let header_end = loop {
-        if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
+const MAX_HEADER_BYTES: usize = 256 * 1024;
+const MAX_BODY_BYTES: usize = 256 * 1024;
+const MAX_STORED_ITEMS: usize = 128;
+const MAX_RESULT_RECEIPTS: usize = 4096;
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+const BAD_REQUEST: &str = "400 Bad Request";
+
+async fn read_head(
+    sock: &mut BufReader<impl AsyncRead + Unpin>,
+    token: Option<&str>,
+) -> Result<(String, usize), &'static str> {
+    let mut limited = sock.take(MAX_HEADER_BYTES as u64 + 1);
+    let mut head = Vec::new();
+    loop {
+        let n = limited.read_until(b'\n', &mut head).await.map_err(|_| BAD_REQUEST)?;
+        if head.len() > MAX_HEADER_BYTES {
+            return Err("431 Request Header Fields Too Large");
         }
-        if data.len() > 256 * 1024 {
-            return None;
-        }
-        let n = sock.read(&mut buf).await.ok()?;
         if n == 0 {
-            return None;
+            return Err(BAD_REQUEST);
         }
-        data.extend_from_slice(&buf[..n]);
-    };
-    let head = String::from_utf8_lossy(&data[..header_end]).to_string();
-    let line = head.lines().next().unwrap_or("");
-    let method = line.split_whitespace().next().unwrap_or("GET").to_string();
-    let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
-    let mut clen = 0usize;
-    let mut headers = vec![];
-    for l in head.lines().skip(1) {
-        if let Some((k, v)) = l.split_once(':') {
-            let (k, v) = (k.trim().to_string(), v.trim().to_string());
-            if k.eq_ignore_ascii_case("content-length") {
-                clen = v.parse().unwrap_or(0);
-            }
-            headers.push((k, v));
-        }
-    }
-    let mut body = data[header_end..].to_vec();
-    while body.len() < clen {
-        let n = sock.read(&mut buf).await.ok()?;
-        if n == 0 {
+        if head.ends_with(b"\r\n\r\n") {
             break;
         }
-        body.extend_from_slice(&buf[..n]);
     }
-    Some((
-        method + " " + &path,
-        headers,
-        String::from_utf8_lossy(&body[..body.len().min(clen)]).to_string(),
-    ))
+    let head = std::str::from_utf8(&head).map_err(|_| BAD_REQUEST)?;
+    let mut lines = head.lines();
+    let mut parts = lines.next().ok_or(BAD_REQUEST)?.split_whitespace();
+    let method = parts.next().ok_or(BAD_REQUEST)?;
+    let path = parts.next().ok_or(BAD_REQUEST)?;
+    if !matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) || parts.next().is_some() {
+        return Err(BAD_REQUEST);
+    }
+    let mut content_length = None;
+    let mut authorization = None;
+    for line in lines.take_while(|line| !line.is_empty()) {
+        let (name, value) = line.split_once(':').ok_or(BAD_REQUEST)?;
+        if name.eq_ignore_ascii_case("content-length") {
+            let value = value.trim();
+            if content_length.is_some() || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(BAD_REQUEST);
+            }
+            content_length = Some(value.parse::<usize>().unwrap_or(usize::MAX));
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(BAD_REQUEST);
+        } else if name.eq_ignore_ascii_case("authorization") {
+            if authorization.replace(value.trim()).is_some() {
+                return Err(BAD_REQUEST);
+            }
+        }
+    }
+    let content_length = content_length.unwrap_or(0);
+    if content_length > MAX_BODY_BYTES {
+        return Err("413 Payload Too Large");
+    }
+    if token.is_some_and(|token| authorization.and_then(|v| v.strip_prefix("Bearer ")) != Some(token)) {
+        return Err("401 Unauthorized");
+    }
+    Ok((format!("{method} {path}"), content_length))
 }
 
 pub async fn serve(state: Arc<McpState>, bind: SocketAddr) -> anyhow::Result<()> {
     let listener = TcpListener::bind(bind).await?;
     info!(%bind, "melissacyber MCP/worker server up");
     loop {
-        let (mut sock, _) = listener.accept().await?;
+        let (sock, _) = listener.accept().await?;
         let st = state.clone();
-        tokio::spawn(async move {
-            let Some((path, headers, body)) = read_http(&mut sock).await else { return };
-            // Bearer auth when a token is configured.
-            if let Some(t) = &st.token {
-                let ok = headers.iter().any(|(k, v)| {
-                    k.eq_ignore_ascii_case("authorization")
-                        && v.trim() == format!("Bearer {t}")
-                });
-                if !ok {
-                    let resp = "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n";
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                    return;
+        tokio::spawn(async move { serve_connection(sock, &st).await });
+    }
+}
+
+async fn serve_connection(sock: impl AsyncRead + AsyncWrite + Unpin, st: &McpState) {
+    let mut sock = BufReader::new(sock);
+    let deadline = Instant::now() + READ_TIMEOUT;
+    let request = timeout_at(deadline, async {
+        let (path, len) = read_head(&mut sock, st.token.as_deref()).await?;
+        let mut body = vec![0; len];
+        sock.read_exact(&mut body).await.map_err(|_| BAD_REQUEST)?;
+        Ok((path, body))
+    }).await;
+    let (status, out) = match request {
+        Ok(Ok((path, body))) => dispatch(st, &path, &body).await,
+        Ok(Err(status)) => (status, String::new()),
+        Err(_) => ("408 Request Timeout", String::new()),
+    };
+    let resp = format!(
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{out}",
+        out.len()
+    );
+    let _ = timeout_at(Instant::now() + READ_TIMEOUT, sock.write_all(resp.as_bytes())).await;
+}
+
+async fn dispatch(st: &McpState, path: &str, body: &[u8]) -> (&'static str, String) {
+    match path {
+        // ---- MCP JSON-RPC ----
+        p if p.ends_with("/mcp") || p == "POST /" || p == "GET /" => {
+            match serde_json::from_slice::<Value>(body) {
+                Ok(req) => ("200 OK", handle_rpc(st, &req).await.to_string()),
+                Err(_) => (BAD_REQUEST, r#"{"error":"bad RPC json"}"#.into()),
+            }
+        }
+        // ---- worker job queue ----
+        p if p.starts_with("POST /jobs") => {
+            let Ok(v) = serde_json::from_slice::<Value>(body) else {
+                return (BAD_REQUEST, r#"{"error":"bad job json"}"#.into());
+            };
+            let mut jobs = st.jobs.lock().unwrap();
+            if jobs.len() >= MAX_STORED_ITEMS {
+                return ("503 Service Unavailable", r#"{"error":"job queue full"}"#.into());
+            }
+            jobs.push_back(v);
+            ("200 OK", r#"{"queued":true}"#.into())
+        }
+        p if p.starts_with("GET /jobs") => match st.jobs.lock().unwrap().pop_front() {
+            Some(j) => ("200 OK", j.to_string()),
+            None => ("204 No Content", String::new()),
+        },
+        "POST /results" => {
+            let Ok(mut result) = serde_json::from_slice::<serde_json::Map<String, Value>>(body) else {
+                return (BAD_REQUEST, r#"{"error":"bad result json"}"#.into());
+            };
+            let mut results = st.results.lock().unwrap();
+            let id = match result.get("result_id") {
+                Some(value) => {
+                    let Some(id) = value.as_str().and_then(|id| Uuid::parse_str(id).ok()) else {
+                        return (BAD_REQUEST, r#"{"error":"result_id must be a UUID"}"#.into());
+                    };
+                    if results.acknowledged.contains(&id) || results.pending.iter().any(|(key, _)| *key == id) {
+                        return ("200 OK", r#"{"stored":true}"#.into());
+                    }
+                    id
+                }
+                None => Uuid::new_v4(),
+            };
+            if results.pending.len() >= MAX_STORED_ITEMS {
+                return ("503 Service Unavailable", r#"{"error":"result store full"}"#.into());
+            }
+            result.insert("result_id".into(), json!(id));
+            results.pending.push((id, Value::Object(result)));
+            ("200 OK", r#"{"stored":true}"#.into())
+        }
+        "POST /results/ack" => {
+            let Ok(ids) = serde_json::from_slice::<HashSet<Uuid>>(body) else {
+                return (BAD_REQUEST, r#"{"error":"expected a JSON array of result UUIDs"}"#.into());
+            };
+            let acknowledged = st.results.lock().unwrap().acknowledge(&ids);
+            ("200 OK", json!({"acknowledged": acknowledged}).to_string())
+        }
+        p if p == "GET /results" || p.ends_with("/results/list") => {
+            let results = st.results.lock().unwrap();
+            let batch: Vec<_> = results.pending.iter().map(|(_, result)| result).collect();
+            ("200 OK", serde_json::to_string(&batch).unwrap())
+        }
+        _ => ("404 Not Found", r#"{"error":"not found"}"#.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result_request(path: &str, body: &Value) -> String {
+        let body = body.to_string();
+        format!(
+            "POST {path} HTTP/1.1\r\nAuthorization: Bearer test-token\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn state() -> McpState {
+        McpState {
+            allow: Allowlist::new(&[]),
+            validators: Arc::new(ValidatorRegistry::default()),
+            oob: OobStore::default(),
+            oob_base: String::new(),
+            jobs: Mutex::new(VecDeque::new()),
+            results: Mutex::default(),
+            token: Some("test-token".into()),
+        }
+    }
+
+    async fn exchange(st: &McpState, request: &str) -> String {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let browser = async {
+            client.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            response
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(serve_connection(server, st), browser).1
+        }).await.expect("server must answer without waiting for more bytes")
+    }
+
+    #[tokio::test]
+    async fn rejected_headers_do_not_wait_for_request_body() {
+        let st = state();
+        let oversized = format!(
+            "POST /jobs HTTP/1.1\r\nAuthorization: Bearer test-token\r\nContent-Length: {}\r\n\r\n",
+            MAX_BODY_BYTES + 1,
+        );
+        assert!(exchange(&st, &oversized).await.starts_with("HTTP/1.1 413"));
+        let unauthorized = "POST /jobs HTTP/1.1\r\nAuthorization: Bearer wrong\r\nContent-Length: 2\r\n\r\n";
+        assert!(exchange(&st, unauthorized).await.starts_with("HTTP/1.1 401"));
+        assert!(st.jobs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn malformed_results_are_not_stored_and_stores_are_bounded() {
+        let st = state();
+        let malformed = "POST /results HTTP/1.1\r\nAuthorization: Bearer test-token\r\nContent-Length: 1\r\n\r\n{";
+        assert!(exchange(&st, malformed).await.starts_with("HTTP/1.1 400"));
+        let invalid_id = result_request("/results", &json!({"result_id":"not-a-uuid"}));
+        assert!(exchange(&st, &invalid_id).await.starts_with("HTTP/1.1 400"));
+        assert!(st.results.lock().unwrap().pending.is_empty());
+        fill_results(&st, MAX_STORED_ITEMS);
+        st.jobs.lock().unwrap().resize(MAX_STORED_ITEMS, Value::Null);
+        for path in ["/jobs", "/results"] {
+            let request = result_request(path, &json!({"result_id":uuid::Uuid::new_v4()}));
+            assert!(exchange(&st, &request).await.starts_with("HTTP/1.1 503"));
+        }
+        let legacy = result_request("/results", &json!({"status":"done"}));
+        assert!(exchange(&st, &legacy).await.starts_with("HTTP/1.1 503"));
+        assert_eq!(st.results.lock().unwrap().pending.len(), MAX_STORED_ITEMS);
+        assert_eq!(st.jobs.lock().unwrap().len(), MAX_STORED_ITEMS);
+    }
+
+    #[tokio::test]
+    async fn resubmitting_same_result_id_succeeds_without_using_capacity() {
+        let st = state();
+        fill_results(&st, MAX_STORED_ITEMS - 1);
+        let outcome = json!({"result_id":uuid::Uuid::new_v4(),"status":"done"});
+        let post = result_request("/results", &outcome);
+        assert!(exchange(&st, &post).await.starts_with("HTTP/1.1 200"));
+        assert!(exchange(&st, &post).await.starts_with("HTTP/1.1 200"));
+        let results = st.results.lock().unwrap();
+        assert_eq!(results.pending.len(), MAX_STORED_ITEMS);
+        assert_eq!(results.pending.iter().filter(|(_, result)| *result == outcome).count(), 1);
+    }
+
+    fn fill_results(st: &McpState, count: usize) -> Vec<Value> {
+        let mut results = st.results.lock().unwrap();
+        let batch: Vec<_> = (0..count)
+            .map(|_| {
+                let id = Uuid::new_v4();
+                (id, json!({"result_id":id,"status":"old"}))
+            })
+            .collect();
+        results.pending.extend(batch.iter().cloned());
+        batch.into_iter().map(|(_, result)| result).collect()
+    }
+
+    const FETCH_RESULTS: &str = "GET /results HTTP/1.1\r\nAuthorization: Bearer test-token\r\n\r\n";
+
+    #[tokio::test]
+    async fn result_without_id_is_fetchable_and_acknowledgeable() {
+        let st = state();
+        let post = result_request("/results", &json!({"status":"done"}));
+        assert!(exchange(&st, &post).await.starts_with("HTTP/1.1 200"));
+
+        let response = exchange(&st, FETCH_RESULTS).await;
+        assert!(response.starts_with("HTTP/1.1 200"));
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        let batch: Vec<Value> = serde_json::from_str(body).unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0]["status"], "done");
+        let id = Uuid::parse_str(batch[0]["result_id"].as_str().unwrap()).unwrap();
+        let ack = result_request("/results/ack", &json!([id]));
+        assert!(exchange(&st, &ack).await.ends_with(r#"{"acknowledged":1}"#));
+        assert!(exchange(&st, FETCH_RESULTS).await.ends_with("\r\n\r\n[]"));
+    }
+
+    #[tokio::test]
+    async fn acknowledging_results_frees_capacity_for_new_outcomes() {
+        let st = state();
+        let outcome = json!({"result_id":uuid::Uuid::new_v4()});
+        let post = result_request("/results", &outcome);
+        let batch = fill_results(&st, MAX_STORED_ITEMS);
+        assert!(exchange(&st, &post).await.starts_with("HTTP/1.1 503"));
+
+        let response = exchange(&st, FETCH_RESULTS).await;
+        assert!(response.starts_with("HTTP/1.1 200"));
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        let fetched: Vec<Value> = serde_json::from_str(body).unwrap();
+        assert_eq!(fetched, batch);
+        assert!(exchange(&st, &post).await.starts_with("HTTP/1.1 503"));
+
+        let consumed = &batch[0];
+        let bad_ack = result_request("/results/ack", &json!([consumed["result_id"], "bad UUID"]));
+        assert!(exchange(&st, &bad_ack).await.starts_with("HTTP/1.1 400"));
+        assert_eq!(exchange(&st, FETCH_RESULTS).await, response);
+        let ack = result_request("/results/ack", &json!([consumed["result_id"]]));
+        assert!(exchange(&st, &ack).await.ends_with(r#"{"acknowledged":1}"#));
+        assert!(exchange(&st, &ack).await.ends_with(r#"{"acknowledged":0}"#));
+        let retry = result_request("/results", consumed);
+        assert!(exchange(&st, &retry).await.starts_with("HTTP/1.1 200"));
+        assert!(exchange(&st, &post).await.starts_with("HTTP/1.1 200"));
+        let mut remaining = batch[1..].to_vec();
+        remaining.push(outcome);
+        let body = serde_json::to_string(&remaining).unwrap();
+        assert!(exchange(&st, FETCH_RESULTS).await.ends_with(&format!("\r\n\r\n{body}")));
+    }
+
+    #[tokio::test]
+    async fn interrupted_result_download_leaves_batch_fetchable() {
+        let st = state();
+        let batch = fill_results(&st, MAX_STORED_ITEMS);
+        let (client, server) = tokio::io::duplex(256);
+        let partial_download = async {
+            let mut client = BufReader::new(client);
+            client.write_all(FETCH_RESULTS.as_bytes()).await.unwrap();
+            let mut line = String::new();
+            client.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "HTTP/1.1 200 OK\r\n");
+            loop {
+                line.clear();
+                assert_ne!(client.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
                 }
             }
-            let (status, out): (&str, String) = match path.as_str() {
-                // ---- MCP JSON-RPC ----
-                p if p.ends_with("/mcp") || p == "POST /" || p == "GET /" => match serde_json::from_str::<Value>(&body) {
-                    Ok(req) => {
-                        let resp = handle_rpc(&st, &req).await;
-                        ("200 OK", resp.to_string())
-                    }
-                    Err(e) => ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
-                },
-                // ---- worker job queue ----
-                p if p.starts_with("POST /jobs") => {
-                    if let Ok(v) = serde_json::from_str::<Value>(&body) {
-                        st.jobs.lock().unwrap().push_back(v);
-                        ("200 OK", r#"{"queued":true}"#.into())
-                    } else {
-                        ("400 Bad Request", r#"{"error":"bad job json"}"#.into())
-                    }
-                }
-                p if p.starts_with("GET /jobs") => {
-                    match st.jobs.lock().unwrap().pop_front() {
-                        Some(j) => ("200 OK", j.to_string()),
-                        None => ("204 No Content", "".into()),
-                    }
-                }
-                p if p.starts_with("POST /results") => {
-                    if let Ok(v) = serde_json::from_str::<Value>(&body) {
-                        st.results.lock().unwrap().push(v);
-                    }
-                    ("200 OK", r#"{"stored":true}"#.into())
-                }
-                p if p.ends_with("/results/list") => {
-                    let r = st.results.lock().unwrap();
-                    ("200 OK", serde_json::to_string(&*r).unwrap())
-                }
-                _ => ("404 Not Found", r#"{"error":"not found"}"#.into()),
-            };
-            let resp = format!(
-                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{out}",
-                out.len()
-            );
-            let _ = sock.write_all(resp.as_bytes()).await;
-        });
+            assert_eq!(client.read_u8().await.unwrap(), b'[');
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(serve_connection(server, &st), partial_download);
+        }).await.unwrap();
+        let response = exchange(&st, FETCH_RESULTS).await;
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        assert_eq!(serde_json::from_str::<Vec<Value>>(body).unwrap(), batch);
     }
 }

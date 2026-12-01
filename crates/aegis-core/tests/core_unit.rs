@@ -129,6 +129,63 @@ fn budget_exhaustion() {
 }
 
 #[tokio::test]
+async fn coverage_report_does_not_mark_planned_but_skipped_endpoints_tested() {
+    let urls = ["http://fixture.invalid/first", "http://fixture.invalid/second"];
+    let mut kg = KnowledgeGraph::default();
+    for url in urls {
+        kg.add_node(Node {
+            id: uuid::Uuid::new_v4(),
+            kind: NodeKind::Endpoint,
+            label: url.into(),
+            data: json!({"url": url, "params": ["item"]}),
+            provenance: None,
+        });
+    }
+    let dir = std::env::temp_dir().join(format!("aegis-coverage-{}", uuid::Uuid::new_v4()));
+    let mut ctx = EngagementCtx {
+        scope: aegis_scope::Scope { targets: vec![], egress_allow: vec![], roe: Default::default() },
+        registry: Arc::new(ToolRegistry::default()),
+        findings_rx: tokio::sync::mpsc::channel(1).1,
+        spawn_rx: tokio::sync::mpsc::channel(1).1,
+        validators: Arc::new(Default::default()),
+        kg: Arc::new(Mutex::new(kg)),
+        spend: Arc::new(Mutex::new(Spend::default())),
+        budget: Budget {
+            max_usd: None, max_agents: 1, max_parallel: 1, wall_clock_secs: None, spent_usd: 0.0,
+        },
+        solver_turns: 1,
+        discovery_turns: 0,
+        artifacts_dir: dir.clone(),
+        samples: 1,
+        patterns: Default::default(),
+        prices: Default::default(),
+        traces_dir: dir.clone(),
+        sweeps: false,
+        skip_discovery: true,
+        resume_keys: Default::default(),
+        packs_dir: dir.join("packs"),
+        policy: None,
+        bounty_sidecar: false,
+        selfop: Default::default(),
+        probe: None,
+    };
+    let provider: Arc<dyn aegis_gateway::LlmProvider> = Arc::new(MockProvider::scripted(vec![
+        Message { role: Role::Assistant, content: "done".into(), tool_calls: vec![], tool_call_id: None },
+    ]));
+    let providers: ProviderFor = Arc::new(move |role| (role == "solver").then(|| provider.clone()));
+    let result = run_engagement(&mut ctx, providers).await.unwrap();
+    let report = std::fs::read_to_string(dir.join("pre_escalation_coverage.txt")).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+
+    assert_eq!(result.endpoints, 2);
+    assert_eq!(result.solver_runs, 1);
+    assert_eq!(report.matches(":tested").count(), 1, "{report}");
+    let (_, frontier) = report.split_once("FRONTIER").unwrap();
+    let skipped = urls.iter().find(|url| frontier.contains(**url)).unwrap();
+    assert!(!report.contains(&format!("{skipped} [")), "{report}");
+}
+
+#[tokio::test]
 async fn critic_gate_drops_findings() {
     // Finding submitted; critic provider rejects -> never reaches validator.
     use aegis_gateway::LlmProvider;

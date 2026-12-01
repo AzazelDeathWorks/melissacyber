@@ -13,6 +13,7 @@ members = [
     "crates/aegis-blue",
     "crates/aegis-evidence",
     "crates/aegis-cli",
+    "crates/aegis-pwn",
 ]
 
 [workspace.package]
