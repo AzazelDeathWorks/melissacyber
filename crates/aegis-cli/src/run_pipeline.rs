@@ -898,7 +898,7 @@ pub async fn worker(controller: Option<String>) -> anyhow::Result<()> {
                     Ok(v) => v,
                     Err(e) => json!({"status": "error", "error": e.to_string()}),
                 };
-                client.deliver_result(&outcome, std::time::Duration::from_secs(5)).await;
+                client.deliver_result(outcome, std::time::Duration::from_secs(5)).await;
             }
             Err(e) => {
                 eprintln!("controller poll failed ({e}) — retrying in 5s");
@@ -982,8 +982,9 @@ impl WorkerController {
         Ok(())
     }
 
-    async fn deliver_result(&self, outcome: &serde_json::Value, retry_delay: std::time::Duration) {
-        while let Err(e) = self.post_result(outcome).await {
+    async fn deliver_result(&self, mut outcome: serde_json::Value, retry_delay: std::time::Duration) {
+        outcome["result_id"] = json!(uuid::Uuid::new_v4());
+        while let Err(e) = self.post_result(&outcome).await {
             eprintln!("controller result submission failed ({e}) — holding result and pausing job polling");
             tokio::time::sleep(retry_delay).await;
         }
@@ -1026,16 +1027,18 @@ mod worker_tests {
             ("503 Service Unavailable", candidate),
             ("200 OK", ""),
             ("200 OK", candidate),
+            ("", ""),
             ("503 Service Unavailable", ""),
             ("200 OK", r#"{"stored":true}"#),
         ];
         let server = tokio::spawn(async move {
+            let mut first_result = None;
             for (i, (status, body)) in responses.into_iter().enumerate() {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut stream = BufReader::new(stream);
                 let mut line = String::new();
                 stream.read_line(&mut line).await.unwrap();
-                let post = i >= responses.len() - 2;
+                let post = i >= responses.len() - 3;
                 assert_eq!(line.trim_end(), if post { "POST /results HTTP/1.1" } else { "GET /jobs HTTP/1.1" });
                 let mut auth = false;
                 let mut len = 0;
@@ -1059,7 +1062,17 @@ mod worker_tests {
                     let mut request = vec![0; len];
                     stream.read_exact(&mut request).await.unwrap();
                     let result: serde_json::Value = serde_json::from_slice(&request).unwrap();
-                    assert_eq!(result, json!({"status":"error","error":"worker refuses: enforcement not wired"}));
+                    assert_eq!(result["status"], "error");
+                    assert_eq!(result["error"], "worker refuses: enforcement not wired");
+                    assert!(uuid::Uuid::parse_str(result["result_id"].as_str().unwrap()).is_ok());
+                    if let Some(first) = &first_result {
+                        assert_eq!(&result, first);
+                    } else {
+                        first_result = Some(result);
+                    }
+                }
+                if status.is_empty() {
+                    continue;
                 }
                 let location = if status == "302 Found" { "Location: /jobs\r\n" } else { "" };
                 let response = format!(
@@ -1080,7 +1093,7 @@ mod worker_tests {
         assert_eq!(job["objective"], "test job");
         let err = run_worker_job(&job).unwrap_err();
         controller.deliver_result(
-            &json!({"status":"error","error":err.to_string()}),
+            json!({"status":"error","error":err.to_string()}),
             std::time::Duration::ZERO,
         ).await;
         server.await.unwrap();

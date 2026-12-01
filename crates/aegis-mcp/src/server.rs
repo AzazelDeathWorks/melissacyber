@@ -226,11 +226,18 @@ async fn dispatch(st: &McpState, path: &str, body: &[u8]) -> (&'static str, Stri
             Some(j) => ("200 OK", j.to_string()),
             None => ("204 No Content", String::new()),
         },
-        p if p.starts_with("POST /results") => {
-            let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        "POST /results" => {
+            let Ok(mut v) = serde_json::from_slice::<Value>(body) else {
                 return (BAD_REQUEST, r#"{"error":"bad result json"}"#.into());
             };
+            let Some(id) = v["result_id"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()) else {
+                return (BAD_REQUEST, r#"{"error":"result_id must be a UUID"}"#.into());
+            };
+            v["result_id"] = json!(id);
             let mut results = st.results.lock().unwrap();
+            if results.iter().any(|result| result["result_id"] == v["result_id"]) {
+                return ("200 OK", r#"{"stored":true}"#.into());
+            }
             if results.len() >= MAX_STORED_ITEMS {
                 return ("503 Service Unavailable", r#"{"error":"result store full"}"#.into());
             }
@@ -252,6 +259,14 @@ async fn dispatch(st: &McpState, path: &str, body: &[u8]) -> (&'static str, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn result_request(path: &str, body: &Value) -> String {
+        let body = body.to_string();
+        format!(
+            "POST {path} HTTP/1.1\r\nAuthorization: Bearer test-token\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
 
     fn state() -> McpState {
         McpState {
@@ -300,9 +315,7 @@ mod tests {
         st.results.lock().unwrap().resize(MAX_STORED_ITEMS, Value::Null);
         st.jobs.lock().unwrap().resize(MAX_STORED_ITEMS, Value::Null);
         for path in ["/jobs", "/results"] {
-            let request = format!(
-                "POST {path} HTTP/1.1\r\nAuthorization: Bearer test-token\r\nContent-Length: 2\r\n\r\n{{}}"
-            );
+            let request = result_request(path, &json!({"result_id":uuid::Uuid::new_v4()}));
             assert!(exchange(&st, &request).await.starts_with("HTTP/1.1 503"));
         }
         assert_eq!(st.results.lock().unwrap().len(), MAX_STORED_ITEMS);
@@ -310,12 +323,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resubmitting_same_result_id_succeeds_without_using_capacity() {
+        let st = state();
+        let missing_id = result_request("/results", &json!({}));
+        assert!(exchange(&st, &missing_id).await.starts_with("HTTP/1.1 400"));
+        st.results.lock().unwrap().resize(MAX_STORED_ITEMS - 1, Value::Null);
+        let outcome = json!({"result_id":uuid::Uuid::new_v4(),"status":"done"});
+        let post = result_request("/results", &outcome);
+        assert!(exchange(&st, &post).await.starts_with("HTTP/1.1 200"));
+        assert!(exchange(&st, &post).await.starts_with("HTTP/1.1 200"));
+        let results = st.results.lock().unwrap();
+        assert_eq!(results.len(), MAX_STORED_ITEMS);
+        assert_eq!(results.iter().filter(|result| **result == outcome).count(), 1);
+    }
+
+    #[tokio::test]
     async fn draining_results_frees_capacity_for_new_outcomes() {
         let st = state();
-        let post = "POST /results HTTP/1.1\r\nAuthorization: Bearer test-token\r\nContent-Length: 2\r\n\r\n{}";
+        let outcome = json!({"result_id":uuid::Uuid::new_v4()});
+        let post = result_request("/results", &outcome);
         let get = "GET /results HTTP/1.1\r\nAuthorization: Bearer test-token\r\n\r\n";
         st.results.lock().unwrap().resize(MAX_STORED_ITEMS, json!({"status":"old"}));
-        assert!(exchange(&st, post).await.starts_with("HTTP/1.1 503"));
+        assert!(exchange(&st, &post).await.starts_with("HTTP/1.1 503"));
 
         let response = exchange(&st, get).await;
         assert!(response.starts_with("HTTP/1.1 200"));
@@ -323,7 +352,7 @@ mod tests {
         let drained: Vec<Value> = serde_json::from_str(body).unwrap();
         assert_eq!(drained, vec![json!({"status":"old"}); MAX_STORED_ITEMS]);
         assert!(exchange(&st, get).await.ends_with("\r\n\r\n[]"));
-        assert!(exchange(&st, post).await.starts_with("HTTP/1.1 200"));
-        assert!(exchange(&st, get).await.ends_with("\r\n\r\n[{}]"));
+        assert!(exchange(&st, &post).await.starts_with("HTTP/1.1 200"));
+        assert!(exchange(&st, get).await.ends_with(&format!("\r\n\r\n[{outcome}]")));
     }
 }
