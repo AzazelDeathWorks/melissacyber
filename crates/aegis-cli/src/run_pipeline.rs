@@ -761,7 +761,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
     if matches!(mode, Mode::Blue | Mode::Purple) {
         let mut rep = aegis_blue::run_blue(&result.verified, &artifacts_dir)?;
         println!(
-            "blue loop: {} detection rule(s), {} replays ({} alerts fired), {} patch advisories -> {}",
+            "blue loop: {} detection rule(s), {} findings replayed ({} with offline rule matches), {} patch advisories -> {}",
             rep.detections.len(),
             rep.replays.len(),
             rep.replays.iter().filter(|r| r.alert_fired).count(),

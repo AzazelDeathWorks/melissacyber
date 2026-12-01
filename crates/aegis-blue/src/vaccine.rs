@@ -4,11 +4,11 @@
 //! Patch generation stays advisory in Faz 2 (LLM-optional); the
 //! detection+replay half is fully deterministic.
 
-use crate::detection::{sigma_for, sigma_matches, DetectionRule};
+use crate::detection::{evaluate_rule, sigma_for, suricata_for, with_recorded_request, DetectionRule, RuleFormat};
 use crate::patch::PatchProposal;
-use crate::replay::ReplayResult;
+use crate::replay::{DetectionReplay, DetectionReplayStatus, ReplayResult};
 use aegis_validate::{Finding, FindingClass, Verdict};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Debug, serde::Serialize)]
 pub struct BlueReport {
@@ -54,32 +54,34 @@ pub fn run_blue(
         if !matches!(verdict, Verdict::Verified { .. }) {
             continue;
         }
-        // 1. Detection rules (deterministic): Sigma for the SIEM,
-        // Suricata for the wire.
-        let rule = sigma_for(f);
-        let rule_path: PathBuf = det_dir.join(format!("{}.yml", rule.id));
-        std::fs::write(&rule_path, &rule.content)?;
-        let suricata = crate::detection::suricata_for(f);
-        std::fs::write(det_dir.join(format!("{}.rule", suricata.id)), &suricata.content)?;
-
-        // 2. Replay: reconstruct the attack request as it actually went
-        // over the wire — path + param=payload — and confirm the rule
-        // fires on it. A rule that cannot catch its own attack is noise.
-        let url = f.evidence["url"]
-            .as_str()
-            .or_else(|| f.evidence["request"]["url"].as_str())
-            .unwrap_or("");
-        let param = f.evidence["param"].as_str().unwrap_or("");
-        let payload = f.evidence["payload"].as_str().unwrap_or("");
-        let attack_request = format!("{url}?{param}={payload}");
-        let alert_fired = sigma_matches(&rule, &attack_request);
+        let mut rules = Vec::new();
+        for (format, artifact, extension) in [
+            (RuleFormat::Sigma, sigma_for(f), "yml"),
+            (RuleFormat::Suricata, suricata_for(f), "rule"),
+        ] {
+            let (rule_id, evaluation) = match artifact {
+                Ok(rule) => {
+                    std::fs::write(det_dir.join(format!("{}.{extension}", rule.id)), &rule.content)?;
+                    let evaluation = with_recorded_request(f, |request| evaluate_rule(&rule, request));
+                    let id = rule.id;
+                    report.detections.push(rule);
+                    (Some(id), evaluation)
+                }
+                Err(err) => (None, Err(err)),
+            };
+            let (status, detail) = match evaluation {
+                Ok(true) => (DetectionReplayStatus::Matched, None),
+                Ok(false) => (DetectionReplayStatus::NoMatch, None),
+                Err(err) => (DetectionReplayStatus::CouldNotEvaluate, Some(err.to_string())),
+            };
+            rules.push(DetectionReplay { rule_id, format, status, detail });
+        }
         report.replays.push(ReplayResult {
             finding_id: f.id,
             exploit_blocked: false, // target unpatched — honest answer
-            alert_fired,
+            alert_fired: rules.iter().any(|rule| rule.status == DetectionReplayStatus::Matched),
+            rules,
         });
-        report.detections.push(rule);
-        report.detections.push(suricata);
 
         // 3. Patch advisory (fix guidance; code diffs land with repo targets).
         report.patch_advisories.push(PatchProposal {
