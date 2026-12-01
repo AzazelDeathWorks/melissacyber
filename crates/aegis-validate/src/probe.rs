@@ -3,9 +3,38 @@
 //! (a 302 off-target must NOT be followed silently).
 
 use aegis_sandbox::{Allowlist, RateLimiter, SessionStore};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+#[derive(Default, Clone, Copy)]
+pub struct RetestProbes {
+    pub completed: bool,
+    pub failed: bool,
+}
+
+tokio::task_local! {
+    static RETEST_PROBES: Cell<RetestProbes>;
+}
+
+pub async fn observe_retest<T>(retest: impl std::future::Future<Output = T>) -> (T, RetestProbes) {
+    RETEST_PROBES.scope(Cell::new(RetestProbes::default()), async {
+        let verdict = retest.await;
+        (verdict, RETEST_PROBES.with(Cell::get))
+    }).await
+}
+
+fn record_probe(result: &anyhow::Result<ProbeResponse>) {
+    let _ = RETEST_PROBES.try_with(|state| {
+        let mut probes = state.get();
+        match result {
+            Ok(r) if r.status < 500 => probes.completed = true,
+            _ => probes.failed = true,
+        }
+        state.set(probes);
+    });
+}
 
 #[derive(Debug, Clone)]
 pub struct ProbeResponse {
@@ -91,6 +120,19 @@ impl ProbeClient {
         headers: &[(String, String)],
         body: Option<String>,
     ) -> anyhow::Result<ProbeResponse> {
+        let result = self.send_nofollow_inner(method, url, params, headers, body).await;
+        record_probe(&result);
+        result
+    }
+
+    async fn send_nofollow_inner(
+        &self,
+        method: &str,
+        url: &str,
+        params: &HashMap<String, String>,
+        headers: &[(String, String)],
+        body: Option<String>,
+    ) -> anyhow::Result<ProbeResponse> {
         let url = reqwest::Url::parse(url)?;
         let host = url.host_str().unwrap_or("").to_string();
         if !self.allow.allows(&host) {
@@ -119,7 +161,7 @@ impl ProbeClient {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
             .collect();
-        let body = resp.text().await.unwrap_or_default();
+        let body = resp.text().await?;
         Ok(ProbeResponse {
             status,
             body,
@@ -131,6 +173,19 @@ impl ProbeClient {
     /// Full request: any method, optional body. Follows up to 5 redirects,
     /// checking each hop against the scope allowlist.
     pub async fn send(
+        &self,
+        method: &str,
+        url: &str,
+        params: &HashMap<String, String>,
+        headers: &[(String, String)],
+        body: Option<String>,
+    ) -> anyhow::Result<ProbeResponse> {
+        let result = self.send_inner(method, url, params, headers, body).await;
+        record_probe(&result);
+        result
+    }
+
+    async fn send_inner(
         &self,
         method: &str,
         url: &str,
@@ -198,7 +253,7 @@ impl ProbeClient {
                     continue;
                 }
             }
-            let body = resp.text().await.unwrap_or_default();
+            let body = resp.text().await?;
             return Ok(ProbeResponse {
                 status,
                 body,

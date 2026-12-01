@@ -786,10 +786,11 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
                     let vers = aegis_blue::verify_patches(&result.verified, &validators_shared).await;
                     for v in &vers {
                         if let Some(r) = rep.replays.iter_mut().find(|r| r.finding_id == v.finding_id) {
-                            r.exploit_blocked = v.exploit_blocked;
+                            r.exploit_blocked = v.exploit_blocked();
                         }
                     }
-                    let blocked = vers.iter().filter(|v| v.exploit_blocked).count();
+                    use aegis_blue::PatchStatus;
+                    let count = |status| vers.iter().filter(|v| v.status == status).count();
                     std::fs::write(
                         artifacts_dir.join("patch_verification.json"),
                         serde_json::to_string_pretty(&vers)?,
@@ -798,7 +799,13 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
                         artifacts_dir.join("blue_report.json"),
                         serde_json::to_string_pretty(&rep)?,
                     )?;
-                    println!("patch verify: {blocked}/{} exploit(s) blocked", vers.len());
+                    println!(
+                        "patch verify: {} blocked, {} still exploitable, {} inconclusive, {} could not retest",
+                        count(PatchStatus::Blocked),
+                        count(PatchStatus::StillExploitable),
+                        count(PatchStatus::Inconclusive),
+                        count(PatchStatus::CouldNotRetest),
+                    );
                 }
                 Ok(o) => println!("patch command exited {:?} — retest skipped", o.status.code()),
                 Err(e) => println!("patch command failed to run: {e}"),

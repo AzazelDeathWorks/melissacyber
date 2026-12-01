@@ -8,11 +8,26 @@ use aegis_validate::{Finding, ValidatorRegistry, Verdict};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PatchStatus {
+    Blocked,
+    StillExploitable,
+    Inconclusive,
+    CouldNotRetest,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PatchVerification {
     pub finding_id: Uuid,
-    pub exploit_blocked: bool,
+    pub status: PatchStatus,
     pub detail: String,
+}
+
+impl PatchVerification {
+    pub fn exploit_blocked(&self) -> bool {
+        self.status == PatchStatus::Blocked
+    }
 }
 
 /// Re-validate every verified finding against the patched target.
@@ -28,23 +43,31 @@ pub async fn verify_patches(
         let Some(val) = validators.get(&f.class) else {
             out.push(PatchVerification {
                 finding_id: f.id,
-                exploit_blocked: false,
+                status: PatchStatus::CouldNotRetest,
                 detail: format!("no validator for {:?} — cannot retest", f.class),
             });
             continue;
         };
-        let r = val.validate(f).await;
-        let blocked = !matches!(r, Verdict::Verified { .. });
+        let (verdict, probes) = aegis_validate::probe::observe_retest(val.validate(f)).await;
+        let (status, detail) = match verdict {
+            Verdict::Verified { reproduction } => (
+                PatchStatus::StillExploitable,
+                format!("still reproducible — patch ineffective: {reproduction}"),
+            ),
+            Verdict::Rejected { reason } if probes.completed && !probes.failed => (
+                PatchStatus::Blocked,
+                format!("no longer reproduces: {reason}"),
+            ),
+            Verdict::Rejected { reason } => (
+                PatchStatus::Inconclusive,
+                format!("no reliable retest exchange; check target health: {reason}"),
+            ),
+            other => (PatchStatus::Inconclusive, format!("inconclusive retest: {other:?}")),
+        };
         out.push(PatchVerification {
             finding_id: f.id,
-            exploit_blocked: blocked,
-            detail: match r {
-                Verdict::Verified { reproduction } => {
-                    format!("still reproducible — patch ineffective: {reproduction}")
-                }
-                Verdict::Rejected { reason } => format!("no longer reproduces: {reason}"),
-                other => format!("inconclusive retest: {other:?}"),
-            },
+            status,
+            detail,
         });
     }
     out

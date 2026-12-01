@@ -70,6 +70,34 @@ async fn patch_verify_retests_validators() {
     let reg = ValidatorRegistry::default();
     let out = verify_patches(&entries, &reg).await;
     assert_eq!(out.len(), 1);
-    assert!(!out[0].exploit_blocked);
+    assert_eq!(out[0].status, PatchStatus::CouldNotRetest);
+    assert!(!out[0].exploit_blocked());
     assert!(out[0].detail.contains("cannot retest"));
+}
+
+#[tokio::test]
+async fn patch_verify_transport_failure_is_inconclusive() {
+    use aegis_sandbox::Allowlist;
+    use aegis_validate::{ProbeClient, ReplayValidator, ValidatorRegistry};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+    });
+
+    let (mut finding, verdict) = verified_sqli();
+    finding.class = FindingClass::Other;
+    finding.evidence = json!({"url": format!("http://{addr}/"), "expect": "fixture-marker"});
+    let mut registry = ValidatorRegistry::default();
+    registry.register(std::sync::Arc::new(ReplayValidator {
+        probe: ProbeClient::new(None).unwrap().with_allow(Allowlist::new(&["127.0.0.1".into()])),
+    }));
+
+    let out = verify_patches(&[(finding, verdict)], &registry).await;
+    server.abort();
+    assert_eq!(out[0].status, PatchStatus::Inconclusive);
+    assert!(!out[0].exploit_blocked());
 }

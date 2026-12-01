@@ -19,6 +19,7 @@ reqwest = { workspace = true }
 aegis-validate = { path = "../aegis-validate" }
 
 [dev-dependencies]
+aegis-sandbox = { path = "../aegis-sandbox" }
 serde_json = { workspace = true }
 uuid = { workspace = true }
 tokio = { workspace = true }
