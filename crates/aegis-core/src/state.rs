@@ -80,24 +80,13 @@ pub fn encode_state(
         }
     }
 
-    // frontier: endpoints with untested potential, verified first then
-    // alphabetical — deterministic
+    // Rank the existing verified frontier before untested report-only rows.
     let mut fr: Vec<(usize, String)> = vec![];
     for (url, cells) in &out.coverage {
-        let verified_count = cells.values().filter(|c| **c == Cell::Verified).count();
-        let untested: Vec<String> = cells
-            .iter()
-            .filter(|(_, c)| **c == Cell::Untested)
-            .map(|(k, _)| k.clone())
-            .collect();
-        if !untested.is_empty() {
-            fr.push((usize::MAX - verified_count.min(1000), url.clone()));
-        }
-    }
-    // endpoints present in tested set or with verified findings rank first
-    for (url, _) in &out.coverage {
-        if !fr.iter().any(|(_, u)| u == url) && out.verified.iter().any(|v| v.contains(url.as_str())) {
+        if out.verified.iter().any(|v| v.contains(url.as_str())) {
             fr.push((0, url.clone()));
+        } else if cells.is_empty() || cells.values().any(|cell| *cell == Cell::Untested) {
+            fr.push((1, url.clone()));
         }
     }
     fr.sort();
@@ -109,6 +98,19 @@ pub fn encode_state(
 /// Render compactly — the prompt-injectable form. Sized for a small
 /// fraction of context, never the whole transcript's worth.
 pub fn render(enc: &StateEncoding) -> String {
+    render_with_frontier(enc, enc.frontier.iter())
+}
+
+pub(crate) fn render_for_solver(enc: &StateEncoding) -> String {
+    render_with_frontier(enc, enc.frontier.iter().filter(|url| {
+        enc.verified.iter().any(|v| v.contains(url.as_str()))
+    }))
+}
+
+fn render_with_frontier<'a>(
+    enc: &StateEncoding,
+    frontier: impl Iterator<Item = &'a String>,
+) -> String {
     let mut s = String::from("ENGAGEMENT STATE (structured digest — trust this over memory):\n");
     if !enc.verified.is_empty() {
         let _ = writeln!(s, "VERIFIED:");
@@ -129,9 +131,10 @@ pub fn render(enc: &StateEncoding) -> String {
             }
         }
     }
-    if !enc.frontier.is_empty() {
+    let mut frontier = frontier.take(8).peekable();
+    if frontier.peek().is_some() {
         let _ = writeln!(s, "FRONTIER (do not retest what VERIFIED already covers):");
-        for f in enc.frontier.iter().take(8) {
+        for f in frontier {
             let _ = writeln!(s, "  {f}");
         }
     }
@@ -141,6 +144,24 @@ pub fn render(enc: &StateEncoding) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untested_endpoint_appears_in_report_frontier_but_not_solver_prompt() {
+        let url = "http://example.com/untested";
+        let mut kg = KnowledgeGraph::default();
+        kg.add_node(aegis_kg::Node {
+            id: uuid::Uuid::new_v4(),
+            kind: NodeKind::Endpoint,
+            label: "untested".into(),
+            data: serde_json::json!({"url": url}),
+            provenance: None,
+        });
+        let enc = encode_state(&kg, &Default::default(), &[], 10);
+        assert_eq!(enc.frontier, [url]);
+        assert!(render(&enc).contains(url));
+        assert!(!render_for_solver(&enc).contains(url));
+        assert!(encode_state(&kg, &Default::default(), &[], 0).frontier.is_empty());
+    }
 
     #[test]
     fn encoding_is_deterministic() {

@@ -1074,7 +1074,7 @@ pub async fn run_engagement(
     // T8 formal state encoding: escalation solvers get the structured
     // KG-derived digest — verified ledger, coverage matrix, frontier —
     // so they chain on what is known instead of re-deriving transcripts.
-    let state_block = {
+    let (state_block, state_report) = {
         let tested: std::collections::HashSet<String> = jobs
             .iter()
             .map(|(t, p, c)| crate::variant::seen_key(*c, &t.url, &p.name))
@@ -1092,7 +1092,8 @@ pub async fn run_engagement(
             })
             .collect();
         let kg = ctx.kg.lock().unwrap();
-        crate::state::render(&crate::state::encode_state(&kg, &tested, &v, 10))
+        let state = crate::state::encode_state(&kg, &tested, &v, 10);
+        (crate::state::render_for_solver(&state), crate::state::render(&state))
     };
     for objective in follow_ups.iter().take(4) {
         if solver_runs >= ctx.budget.max_agents || ctx.budget.exhausted() {
@@ -1186,6 +1187,9 @@ pub async fn run_engagement(
     let _ = stop_tx.send(());
     let _ = intake.await;
     let verified = collect.await.unwrap_or_default();
+    if let Err(e) = std::fs::write(ctx.traces_dir.join("pre_escalation_coverage.txt"), state_report) {
+        tracing::warn!(error = %e, "could not save engagement coverage report");
+    }
     let rejected = *rejected.lock().unwrap();
     let rejected_list_out: Vec<(String, String)> =
         rejected_list.lock().unwrap().iter().cloned().collect();
