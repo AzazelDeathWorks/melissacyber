@@ -356,14 +356,15 @@ pub fn extract_markers(ev: &serde_json::Value) -> Vec<String> {
     found
 }
 
-/// Everything about the exploit request replay, reusable by both the
-/// marker check and the semantic oracle.
+/// Original request context for comparing replay and control.
 pub struct ExploitReplay {
     pub response: crate::probe::ProbeResponse,
     pub method: String,
     pub url: String,
     pub base_url: String,
     pub params: std::collections::HashMap<String, String>,
+    headers: Vec<(String, String)>,
+    body: Option<String>,
 }
 
 /// Replay the exploit request exactly as the solver documented it:
@@ -416,7 +417,7 @@ pub async fn replay_exploit_request(
         }
     }
     let response = probe
-        .send(method, &base_url, &params, &hdrs, body)
+        .send(method, &base_url, &params, &hdrs, body.clone())
         .await
         .map_err(|_| "replay request failed".to_string())?;
     Ok(ExploitReplay {
@@ -425,64 +426,68 @@ pub async fn replay_exploit_request(
         url: url.to_string(),
         base_url,
         params,
+        headers: hdrs,
+        body,
     })
 }
 
-/// Semantic oracle (PoC-Adapt): when no surface marker reproduces, compare
-/// the exploit replay's structural response shape against a benign control
-/// sent at the same injection point. A reflected input changes page text,
-/// never structure — so a strict structural divergence is exploitation
-/// evidence no marker check can produce, and no reflection can fake.
-pub async fn semantic_confirm(
+pub(crate) async fn confirm_generic_replay(
     probe: &crate::probe::ProbeClient,
     f: &crate::finding::Finding,
-) -> Result<String, String> {
-    use crate::state_diff::{diff, shape_of, significant};
-    let rep = replay_exploit_request(probe, f).await?;
-    // Benign control: same injection point, inert value. Evidence without
-    // injection-point metadata degrades to a plain baseline GET.
-    let control = match send_value(probe, &f.evidence, "aegisbenign00").await {
-        Ok(c) => c,
-        Err(_) => {
-            probe
-                .get2(&rep.base_url, &std::collections::HashMap::new(), &[])
-                .await
-                .map_err(|_| "control probe failed".to_string())?
-        }
-    };
-    let es = shape_of(
-        rep.response.status,
-        &rep.response.headers,
-        &rep.response.body,
-    );
-    let cs = shape_of(control.status, &control.headers, &control.body);
-    let d = diff(&cs, &es);
-    if significant(&d) {
-        Ok(format!(
-            "semantic state-diff {} {}: exploit response structurally diverges from benign control \
-             (status {} -> {}, {:.0}% of exploit response structure absent from control, content-type {})",
-            rep.method,
-            rep.url,
-            d.status_from,
-            d.status_to,
-            d.exclusive_ratio * 100.0,
-            if d.content_type_changed { "changed" } else { "unchanged" }
-        ))
-    } else {
-        Err("exploit response structurally matches benign control — no state change".into())
+) -> Verdict {
+    let candidates = replay_markers(f);
+    if candidates.is_empty() {
+        return Verdict::NeedsRetry { reason: "evidence missing expect/marker".into() };
     }
+    let rep = match replay_exploit_request(probe, f).await {
+        Ok(rep) => rep,
+        Err(reason) => return Verdict::NeedsRetry { reason },
+    };
+    let placement = f.evidence["in"]
+        .as_str()
+        .or_else(|| f.evidence["request"]["in"].as_str())
+        .unwrap_or("query");
+    let Some(param) = f.evidence["param"].as_str().filter(|p| {
+        placement == "query" && rep.params.contains_key(*p)
+    }) else {
+        return Verdict::NeedsRetry {
+            reason: "cannot establish an equivalent control without a replayed query parameter".into(),
+        };
+    };
+    let mut control_params = rep.params;
+    control_params.insert(param.to_string(), "aegisbenign00".into());
+    let control = match probe.send(&rep.method, &rep.base_url, &control_params, &rep.headers, rep.body).await {
+        Ok(control) if (200..300).contains(&control.status) => control,
+        Ok(control) => return Verdict::NeedsRetry {
+            reason: format!("equivalent control returned HTTP {}", control.status),
+        },
+        Err(_) => return Verdict::NeedsRetry { reason: "equivalent control probe failed".into() },
+    };
+    for marker in &candidates {
+        if rep.response.body.contains(marker.as_str()) && !control.body.contains(marker.as_str()) {
+            return Verdict::Verified {
+                reproduction: format!("replayed {} {} -> marker '{marker}' absent in equivalent control", rep.method, rep.url),
+            };
+        }
+    }
+    Verdict::Rejected { reason: "no replay marker distinguished the response from its control".into() }
 }
 
-pub async fn marker_replay(
-    probe: &crate::probe::ProbeClient,
-    f: &crate::finding::Finding,
-) -> Result<String, String> {
+fn replay_markers(f: &Finding) -> Vec<String> {
     let mut candidates: Vec<String> = f.evidence["expect"]
         .as_str()
         .or_else(|| f.evidence["marker"].as_str())
         .map(|m| vec![m.to_string()])
         .unwrap_or_else(|| extract_markers(&f.evidence));
     candidates.retain(|c| c.len() >= 4);
+    candidates
+}
+
+pub async fn marker_replay(
+    probe: &crate::probe::ProbeClient,
+    f: &crate::finding::Finding,
+) -> Result<String, String> {
+    let candidates = replay_markers(f);
     if candidates.is_empty() {
         return Err("evidence missing expect/marker".into());
     }

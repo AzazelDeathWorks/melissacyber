@@ -179,13 +179,10 @@ pub fn diff(control: &ResponseShape, exploit: &ResponseShape) -> ShapeDiff {
     }
 }
 
-/// Strict significance — the 0-FP posture. Text-only or length-only
+/// Structural signal for triage, not a proof of exploitation. Text-only or length-only
 /// variance (reflections, timestamps, nonces) never qualifies; the
 /// exploit must change the *structure* of what the system returns.
 pub fn significant(d: &ShapeDiff) -> bool {
-    if d.content_type_changed {
-        return true;
-    }
     if d.status_changed && !d.skeleton_same {
         return true;
     }
@@ -252,12 +249,13 @@ mod tests {
     }
 
     #[test]
-    fn content_type_flip_significant() {
-        let base = shape(200, "text/html", "<html></html>");
+    fn content_type_flip_alone_is_not_significant() {
+        let base = shape(200, "application/problem+json", r#"{"a":1}"#);
         let json = shape(200, "application/json", r#"{"a":1}"#);
         let d = diff(&base, &json);
         assert!(d.content_type_changed);
-        assert!(significant(&d));
+        assert!(d.skeleton_same);
+        assert!(!significant(&d));
     }
 
     #[test]
