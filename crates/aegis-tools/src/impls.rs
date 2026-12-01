@@ -31,6 +31,18 @@ fn arg_str<'a>(args: &'a Value, k: &str) -> Result<&'a str, ToolError> {
         .ok_or_else(|| ToolError::Sandbox(format!("missing arg '{k}'")))
 }
 
+fn truncate_output(mut output: String, limit: usize, suffix: &str) -> String {
+    if output.len() > limit {
+        let mut end = limit;
+        while !output.is_char_boundary(end) {
+            end -= 1;
+        }
+        output.truncate(end);
+        output.push_str(suffix);
+    }
+    output
+}
+
 // ---------- terminal (docker exec inside the attack box) ----------
 
 pub struct TerminalTool {
@@ -162,11 +174,7 @@ impl Tool for HttpTool {
             .map(|(k, v)| (k.to_string(), json!(v.to_str().unwrap_or(""))))
             .collect::<serde_json::Map<_, _>>();
         let body = resp.text().await.unwrap_or_default();
-        let body = if body.len() > 64 * 1024 {
-            format!("{}…[truncated]", &body[..64 * 1024])
-        } else {
-            body
-        };
+        let body = truncate_output(body, 64 * 1024, "…[truncated]");
         out(json!({"status": status, "headers": headers, "body": body}))
     }
 }
@@ -1475,11 +1483,7 @@ async fn run_ext(bin: &str, args: &[String], timeout_s: u64) -> Result<String, T
         let tail: String = stderr.chars().take(400).collect();
         s.push_str(&format!("\n[exit {:?}] {}", out.status.code(), tail));
     }
-    if s.len() > EXT_MAX_BYTES {
-        s.truncate(EXT_MAX_BYTES);
-        s.push_str("\n...[output truncated]");
-    }
-    Ok(s)
+    Ok(truncate_output(s, EXT_MAX_BYTES, "\n...[output truncated]"))
 }
 
 fn valid_port_spec(p: &str) -> bool {
@@ -1688,7 +1692,18 @@ impl Tool for SqlmapConfirmTool {
 
 #[cfg(test)]
 mod tests {
-    use super::extract_input_value;
+    use super::{extract_input_value, truncate_output, EXT_MAX_BYTES};
+
+    #[test]
+    fn output_limits_respect_utf8_boundaries() {
+        for limit in [EXT_MAX_BYTES, 64 * 1024] {
+            let prefix = "a".repeat(limit - 1);
+            let output = format!("{prefix}é");
+            assert_eq!(truncate_output(output, limit, "[truncated]"), format!("{prefix}[truncated]"));
+            let exact = "a".repeat(limit);
+            assert_eq!(truncate_output(exact.clone(), limit, "[truncated]"), exact);
+        }
+    }
 
     #[test]
     fn csrf_token_extracted_both_attr_orders() {
