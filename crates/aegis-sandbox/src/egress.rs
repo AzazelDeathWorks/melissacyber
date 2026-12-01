@@ -6,8 +6,9 @@
 //! a single byte leaves. Prompt-level scope lists can be bypassed by a
 //! confused agent; iptables/proxy cannot.
 
+use ipnet::IpNet;
 use std::collections::HashSet;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{info, warn};
@@ -16,12 +17,14 @@ use tracing::{info, warn};
 pub struct Allowlist {
     /// Exact hosts or suffix rules (".example.com" covers subdomains).
     hosts: HashSet<String>,
+    networks: Vec<IpNet>,
 }
 
 impl Allowlist {
     pub fn new(entries: &[String]) -> Self {
         Self {
             hosts: entries.iter().map(|e| e.to_ascii_lowercase()).collect(),
+            networks: entries.iter().filter_map(|entry| entry.parse().ok()).collect(),
         }
     }
 
@@ -87,6 +90,13 @@ impl Allowlist {
     }
 
     pub fn allows(&self, host: &str) -> bool {
+        let literal = match host.strip_prefix('[').and_then(|host| host.strip_suffix(']')) {
+            Some(host) => host.parse::<Ipv6Addr>().ok().map(IpAddr::V6),
+            None => host.parse::<IpAddr>().ok(),
+        };
+        if literal.is_some_and(|ip| self.networks.iter().any(|network| network.contains(&ip))) {
+            return true;
+        }
         let h = Self::normalize(host);
         if self.hosts.contains(&h) {
             return true;
@@ -95,6 +105,24 @@ impl Allowlist {
             rule.starts_with('.') && (h.ends_with(rule) || h == &rule[1..])
         })
     }
+}
+
+fn parse_authority(authority: &str, default_port: u16) -> Option<(&str, u16)> {
+    if let Some(literal) = authority.strip_prefix('[') {
+        let (host, suffix) = literal.split_once(']')?;
+        host.parse::<Ipv6Addr>().ok()?;
+        let port = if suffix.is_empty() {
+            default_port
+        } else {
+            suffix.strip_prefix(':')?.parse().ok()?
+        };
+        return Some((host, port));
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, port.parse().ok()?),
+        None => (authority, default_port),
+    };
+    (!host.is_empty()).then_some((host, port))
 }
 
 pub struct EgressProxy {
@@ -145,8 +173,10 @@ async fn handle(mut client: TcpStream, allow: &Allowlist) -> anyhow::Result<()> 
 
     if method.eq_ignore_ascii_case("CONNECT") {
         // CONNECT host:port HTTP/1.1
-        let host = target.split(':').next().unwrap_or("");
-        let port: u16 = target.split(':').nth(1).and_then(|p| p.parse().ok()).unwrap_or(443);
+        let Some((host, port)) = parse_authority(target, 443) else {
+            client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await?;
+            return Ok(());
+        };
         return tunnel(client, host, port, allow, true).await;
     }
 
@@ -161,7 +191,10 @@ async fn handle(mut client: TcpStream, allow: &Allowlist) -> anyhow::Result<()> 
                 .map(|l| l[5..].trim())
         })
         .unwrap_or("");
-    let host_only = host.split(':').next().unwrap_or("");
+    let Some((host_only, port)) = parse_authority(host, 80) else {
+        client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await?;
+        return Ok(());
+    };
     if !allow.allows(host_only) {
         warn!(host = host_only, "egress DENIED (out of scope)");
         client
@@ -169,7 +202,6 @@ async fn handle(mut client: TcpStream, allow: &Allowlist) -> anyhow::Result<()> 
             .await?;
         return Ok(());
     }
-    let port: u16 = host.split(':').nth(1).and_then(|p| p.parse().ok()).unwrap_or(80);
     let mut upstream = TcpStream::connect((host_only, port)).await?;
     upstream.write_all(&buf[..n]).await?;
     let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
@@ -203,6 +235,22 @@ async fn tunnel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cidr_matches_only_literal_addresses_in_the_configured_networks() {
+        let a = Allowlist::new(&["10.0.0.0/8".into(), "2001:db8::/32".into()]);
+        assert!(a.allows("10.42.0.5"));
+        assert!(a.allows("2001:db8:abcd::1"));
+        assert!(a.allows("[2001:db8:abcd::1]"));
+        assert!(!a.allows("11.42.0.5"));
+        assert!(!a.allows("2001:db9::1"));
+        assert!(!a.allows("10.42.0.5.example"));
+        assert!(!a.allows("localhost"));
+        let (host, port) = parse_authority("[2001:db8:abcd::1]:8443", 443).unwrap();
+        assert!(a.allows(host));
+        assert_eq!(port, 8443);
+        assert!(parse_authority("[2001:db8::1:8443", 443).is_none());
+    }
 
     #[test]
     fn allowlist_exact_and_suffix() {
