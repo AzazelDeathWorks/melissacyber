@@ -256,11 +256,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
                 Err(e) => {
                     // Host exec bypasses the network-level scope proxy —
                     // only permit it for local lab targets.
-                    let all_local = scope.targets.iter().all(|t| {
-                        url::Url::parse(&t.value)
-                            .map(|u| matches!(u.host_str(), Some("127.0.0.1") | Some("localhost") | Some("[::1]")))
-                            .unwrap_or(true)
-                    });
+                    let all_local = scope.targets.iter().all(|t| is_local_lab_url(&t.value));
                     if !all_local {
                         anyhow::bail!(
                             "docker sandbox failed ({e}) and targets are not local — refusing un-sandboxed host exec (scope guarantee)"
@@ -1080,6 +1076,23 @@ mod worker_tests {
         controller.post_result(&json!({"status":"error","error":err.to_string()})).await.unwrap();
         server.await.unwrap();
     }
+}
+
+fn is_local_lab_url(target: &str) -> bool {
+    url::Url::parse(target).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn malformed_target_does_not_allow_host_fallback() {
+    assert!(!is_local_lab_url("127.0.0.1:8899"));
+    assert!(!is_local_lab_url("http://[::1"));
+    assert!(!is_local_lab_url("http://example.com"));
+    assert!(is_local_lab_url("http://127.0.0.1:8899"));
+    assert!(is_local_lab_url("http://[::1]:8899"));
 }
 
 /// `aegis arena` — purple co-evolution (T9): attacker policy vs defender
