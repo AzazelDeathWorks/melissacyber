@@ -237,6 +237,10 @@ async fn dispatch(st: &McpState, path: &str, body: &[u8]) -> (&'static str, Stri
             results.push(v);
             ("200 OK", r#"{"stored":true}"#.into())
         }
+        "GET /results" => {
+            let results = std::mem::take(&mut *st.results.lock().unwrap());
+            ("200 OK", serde_json::to_string(&results).unwrap())
+        }
         p if p.ends_with("/results/list") => {
             let r = st.results.lock().unwrap();
             ("200 OK", serde_json::to_string(&*r).unwrap())
@@ -303,5 +307,23 @@ mod tests {
         }
         assert_eq!(st.results.lock().unwrap().len(), MAX_STORED_ITEMS);
         assert_eq!(st.jobs.lock().unwrap().len(), MAX_STORED_ITEMS);
+    }
+
+    #[tokio::test]
+    async fn draining_results_frees_capacity_for_new_outcomes() {
+        let st = state();
+        let post = "POST /results HTTP/1.1\r\nAuthorization: Bearer test-token\r\nContent-Length: 2\r\n\r\n{}";
+        let get = "GET /results HTTP/1.1\r\nAuthorization: Bearer test-token\r\n\r\n";
+        st.results.lock().unwrap().resize(MAX_STORED_ITEMS, json!({"status":"old"}));
+        assert!(exchange(&st, post).await.starts_with("HTTP/1.1 503"));
+
+        let response = exchange(&st, get).await;
+        assert!(response.starts_with("HTTP/1.1 200"));
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        let drained: Vec<Value> = serde_json::from_str(body).unwrap();
+        assert_eq!(drained, vec![json!({"status":"old"}); MAX_STORED_ITEMS]);
+        assert!(exchange(&st, get).await.ends_with("\r\n\r\n[]"));
+        assert!(exchange(&st, post).await.starts_with("HTTP/1.1 200"));
+        assert!(exchange(&st, get).await.ends_with("\r\n\r\n[{}]"));
     }
 }

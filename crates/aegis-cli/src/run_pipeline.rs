@@ -866,7 +866,7 @@ pub async fn serve(port: u16, _mcp: bool, bind: &str, token: Option<String>) -> 
         results: std::sync::Mutex::new(vec![]),
         token,
     });
-    println!("melissacyber server on {bind}:{port} — POST /mcp (JSON-RPC), POST/GET /jobs, POST /results");
+    println!("melissacyber server on {bind}:{port} — POST /mcp (JSON-RPC), POST/GET /jobs, POST /results, GET /results (drain)");
     aegis_mcp::serve(state, SocketAddr::new(bind_ip, port)).await
 }
 
@@ -898,9 +898,7 @@ pub async fn worker(controller: Option<String>) -> anyhow::Result<()> {
                     Ok(v) => v,
                     Err(e) => json!({"status": "error", "error": e.to_string()}),
                 };
-                if let Err(e) = client.post_result(&outcome).await {
-                    eprintln!("controller result submission failed: {e}");
-                }
+                client.deliver_result(&outcome, std::time::Duration::from_secs(5)).await;
             }
             Err(e) => {
                 eprintln!("controller poll failed ({e}) — retrying in 5s");
@@ -983,6 +981,13 @@ impl WorkerController {
         }
         Ok(())
     }
+
+    async fn deliver_result(&self, outcome: &serde_json::Value, retry_delay: std::time::Duration) {
+        while let Err(e) = self.post_result(outcome).await {
+            eprintln!("controller result submission failed ({e}) — holding result and pausing job polling");
+            tokio::time::sleep(retry_delay).await;
+        }
+    }
 }
 
 fn run_worker_job(_job: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
@@ -1021,6 +1026,7 @@ mod worker_tests {
             ("503 Service Unavailable", candidate),
             ("200 OK", ""),
             ("200 OK", candidate),
+            ("503 Service Unavailable", ""),
             ("200 OK", r#"{"stored":true}"#),
         ];
         let server = tokio::spawn(async move {
@@ -1029,7 +1035,7 @@ mod worker_tests {
                 let mut stream = BufReader::new(stream);
                 let mut line = String::new();
                 stream.read_line(&mut line).await.unwrap();
-                let post = i == responses.len() - 1;
+                let post = i >= responses.len() - 2;
                 assert_eq!(line.trim_end(), if post { "POST /results HTTP/1.1" } else { "GET /jobs HTTP/1.1" });
                 let mut auth = false;
                 let mut len = 0;
@@ -1073,7 +1079,10 @@ mod worker_tests {
         let job = controller.poll_job().await.unwrap().unwrap();
         assert_eq!(job["objective"], "test job");
         let err = run_worker_job(&job).unwrap_err();
-        controller.post_result(&json!({"status":"error","error":err.to_string()})).await.unwrap();
+        controller.deliver_result(
+            &json!({"status":"error","error":err.to_string()}),
+            std::time::Duration::ZERO,
+        ).await;
         server.await.unwrap();
     }
 }
