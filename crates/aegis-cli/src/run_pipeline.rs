@@ -885,36 +885,107 @@ fn scope_allow_or_default() -> Vec<String> {
 /// Poll the controller and refuse work until worker policy enforcement is wired.
 pub async fn worker(controller: Option<String>) -> anyhow::Result<()> {
     let ctl = controller.unwrap_or_else(|| "http://127.0.0.1:7420".into());
-    let client = reqwest::Client::new();
+    let token = match std::env::var("AEGIS_CONTROLLER_TOKEN") {
+        Ok(token) => Some(token),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => anyhow::bail!("AEGIS_CONTROLLER_TOKEN must be valid Unicode"),
+    };
+    let client = WorkerController::new(&ctl, token.as_deref())?;
     println!("worker -> {ctl} (Ctrl+C to stop)");
     loop {
-        let resp = client.get(format!("{ctl}/jobs")).send().await;
-        match resp {
-            Ok(r) if r.status() == reqwest::StatusCode::NO_CONTENT => {
+        match client.poll_job().await {
+            Ok(None) => {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             }
-            Ok(r) => {
-                let job: serde_json::Value = r.json().await.unwrap_or(json!({}));
-                let objective = job["objective"].as_str().unwrap_or("").to_string();
-                let outcome = if objective.is_empty() {
-                    json!({"status": "empty_job"})
-                } else {
-                    match run_worker_job(&job) {
-                        Ok(v) => v,
-                        Err(e) => json!({"status": "error", "error": e.to_string()}),
-                    }
+            Ok(Some(job)) => {
+                let outcome = match run_worker_job(&job) {
+                    Ok(v) => v,
+                    Err(e) => json!({"status": "error", "error": e.to_string()}),
                 };
-                let _ = client
-                    .post(format!("{ctl}/results"))
-                    .json(&outcome)
-                    .send()
-                    .await;
+                if let Err(e) = client.post_result(&outcome).await {
+                    eprintln!("controller result submission failed: {e}");
+                }
             }
             Err(e) => {
-                eprintln!("controller unreachable ({e}) — retrying in 5s");
+                eprintln!("controller poll failed ({e}) — retrying in 5s");
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             }
         }
+    }
+}
+
+struct WorkerController {
+    client: reqwest::Client,
+    jobs_url: String,
+    results_url: String,
+}
+
+impl WorkerController {
+    fn new(controller: &str, token: Option<&str>) -> anyhow::Result<Self> {
+        let url = reqwest::Url::parse(controller)?;
+        if !matches!(url.scheme(), "http" | "https")
+            || url.host().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            anyhow::bail!("expected an HTTP(S) controller base URL without credentials, query, or fragment");
+        }
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(20));
+        if let Some(token) = token {
+            if token.trim().is_empty() {
+                anyhow::bail!("AEGIS_CONTROLLER_TOKEN must not be empty");
+            }
+            if url.scheme() == "http" {
+                let loopback = match url.host() {
+                    Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                    Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                    Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+                    None => false,
+                };
+                if !loopback {
+                    anyhow::bail!("a bearer token requires HTTPS or a loopback HTTP controller");
+                }
+                builder = builder.no_proxy();
+            }
+            let mut headers = reqwest::header::HeaderMap::new();
+            let mut auth = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))?;
+            auth.set_sensitive(true);
+            headers.insert(reqwest::header::AUTHORIZATION, auth);
+            builder = builder.default_headers(headers);
+        }
+        let base = url.as_str().trim_end_matches('/');
+        Ok(Self {
+            client: builder.build()?,
+            jobs_url: format!("{base}/jobs"),
+            results_url: format!("{base}/results"),
+        })
+    }
+
+    async fn poll_job(&self) -> anyhow::Result<Option<serde_json::Value>> {
+        let response = self.client.get(&self.jobs_url).send().await?;
+        match response.status() {
+            reqwest::StatusCode::NO_CONTENT => Ok(None),
+            reqwest::StatusCode::OK => {
+                let job: serde_json::Value = response.json().await?;
+                if !job.is_object() {
+                    anyhow::bail!("controller job response must be a JSON object");
+                }
+                Ok(Some(job))
+            }
+            status => anyhow::bail!("GET /jobs returned HTTP {status}"),
+        }
+    }
+
+    async fn post_result(&self, outcome: &serde_json::Value) -> anyhow::Result<()> {
+        let status = self.client.post(&self.results_url).json(outcome).send().await?.status();
+        if !status.is_success() {
+            anyhow::bail!("POST /results returned HTTP {status}");
+        }
+        Ok(())
     }
 }
 
@@ -925,12 +996,89 @@ fn run_worker_job(_job: &serde_json::Value) -> anyhow::Result<serde_json::Value>
 #[cfg(test)]
 mod worker_tests {
     use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     #[test]
     fn worker_refuses_job_without_enforcement() {
         let job = json!({"objective": "test job", "allow": ["127.0.0.1"], "turns": 1});
         let err = run_worker_job(&job).unwrap_err();
         assert_eq!(err.to_string(), "worker refuses: enforcement not wired");
+    }
+
+    #[test]
+    fn worker_controller_refuses_bearer_token_over_remote_http() {
+        let err = WorkerController::new("http://controller.example", Some("fixture-token"))
+            .err()
+            .unwrap();
+        assert_eq!(err.to_string(), "a bearer token requires HTTPS or a loopback HTTP controller");
+    }
+
+    #[tokio::test]
+    async fn worker_controller_authenticates_and_distinguishes_poll_statuses() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let candidate = r#"{"objective":"test job"}"#;
+        let responses = [
+            ("204 No Content", ""),
+            ("401 Unauthorized", candidate),
+            ("302 Found", candidate),
+            ("503 Service Unavailable", candidate),
+            ("200 OK", ""),
+            ("200 OK", candidate),
+            ("200 OK", r#"{"stored":true}"#),
+        ];
+        let server = tokio::spawn(async move {
+            for (i, (status, body)) in responses.into_iter().enumerate() {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let post = i == responses.len() - 1;
+                assert_eq!(line.trim_end(), if post { "POST /results HTTP/1.1" } else { "GET /jobs HTTP/1.1" });
+                let mut auth = false;
+                let mut len = 0;
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("authorization") {
+                            assert!(value.trim() == "Bearer fixture-token");
+                            auth = true;
+                        } else if name.eq_ignore_ascii_case("content-length") {
+                            len = value.trim().parse().unwrap();
+                        }
+                    }
+                }
+                assert!(auth);
+                if post {
+                    let mut request = vec![0; len];
+                    stream.read_exact(&mut request).await.unwrap();
+                    let result: serde_json::Value = serde_json::from_slice(&request).unwrap();
+                    assert_eq!(result, json!({"status":"error","error":"worker refuses: enforcement not wired"}));
+                }
+                let location = if status == "302 Found" { "Location: /jobs\r\n" } else { "" };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.get_mut().write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let controller = WorkerController::new(&format!("http://{addr}"), Some("fixture-token")).unwrap();
+        assert!(controller.poll_job().await.unwrap().is_none());
+        for code in ["401", "302", "503"] {
+            assert!(controller.poll_job().await.unwrap_err().to_string().contains(code));
+        }
+        assert!(controller.poll_job().await.is_err(), "a 200 with no JSON is not a job");
+        let job = controller.poll_job().await.unwrap().unwrap();
+        assert_eq!(job["objective"], "test job");
+        let err = run_worker_job(&job).unwrap_err();
+        controller.post_result(&json!({"status":"error","error":err.to_string()})).await.unwrap();
+        server.await.unwrap();
     }
 }
 

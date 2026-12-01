@@ -107,6 +107,7 @@ enum Cmd {
     },
     /// Poll as a distributed worker; jobs are refused until policy enforcement is wired.
     Worker {
+        /// Controller base URL. Set AEGIS_CONTROLLER_TOKEN for bearer authentication.
         #[arg(long)]
         controller: Option<String>,
     },
