@@ -10,8 +10,9 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
+use tokio::time::{timeout_at, Duration, Instant};
 use tracing::info;
 
 pub struct McpState {
@@ -109,115 +110,198 @@ async fn handle_rpc(st: &McpState, req: &Value) -> Value {
 
 /// Read one HTTP request: headers until \r\n\r\n, then body per
 /// Content-Length (loop — a single 64KB read silently truncated bodies).
-async fn read_http(
-    sock: &mut tokio::net::TcpStream,
-) -> Option<(String, Vec<(String, String)>, String)> {
-    let mut data = Vec::new();
-    let mut buf = [0u8; 8192];
-    let header_end = loop {
-        if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
+const MAX_HEADER_BYTES: usize = 256 * 1024;
+const MAX_BODY_BYTES: usize = 256 * 1024;
+const MAX_STORED_ITEMS: usize = 128;
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+const BAD_REQUEST: &str = "400 Bad Request";
+
+async fn read_head(
+    sock: &mut BufReader<impl AsyncRead + Unpin>,
+    token: Option<&str>,
+) -> Result<(String, usize), &'static str> {
+    let mut limited = sock.take(MAX_HEADER_BYTES as u64 + 1);
+    let mut head = Vec::new();
+    loop {
+        let n = limited.read_until(b'\n', &mut head).await.map_err(|_| BAD_REQUEST)?;
+        if head.len() > MAX_HEADER_BYTES {
+            return Err("431 Request Header Fields Too Large");
         }
-        if data.len() > 256 * 1024 {
-            return None;
-        }
-        let n = sock.read(&mut buf).await.ok()?;
         if n == 0 {
-            return None;
+            return Err(BAD_REQUEST);
         }
-        data.extend_from_slice(&buf[..n]);
-    };
-    let head = String::from_utf8_lossy(&data[..header_end]).to_string();
-    let line = head.lines().next().unwrap_or("");
-    let method = line.split_whitespace().next().unwrap_or("GET").to_string();
-    let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
-    let mut clen = 0usize;
-    let mut headers = vec![];
-    for l in head.lines().skip(1) {
-        if let Some((k, v)) = l.split_once(':') {
-            let (k, v) = (k.trim().to_string(), v.trim().to_string());
-            if k.eq_ignore_ascii_case("content-length") {
-                clen = v.parse().unwrap_or(0);
-            }
-            headers.push((k, v));
-        }
-    }
-    let mut body = data[header_end..].to_vec();
-    while body.len() < clen {
-        let n = sock.read(&mut buf).await.ok()?;
-        if n == 0 {
+        if head.ends_with(b"\r\n\r\n") {
             break;
         }
-        body.extend_from_slice(&buf[..n]);
     }
-    Some((
-        method + " " + &path,
-        headers,
-        String::from_utf8_lossy(&body[..body.len().min(clen)]).to_string(),
-    ))
+    let head = std::str::from_utf8(&head).map_err(|_| BAD_REQUEST)?;
+    let mut lines = head.lines();
+    let mut parts = lines.next().ok_or(BAD_REQUEST)?.split_whitespace();
+    let method = parts.next().ok_or(BAD_REQUEST)?;
+    let path = parts.next().ok_or(BAD_REQUEST)?;
+    if !matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) || parts.next().is_some() {
+        return Err(BAD_REQUEST);
+    }
+    let mut content_length = None;
+    let mut authorization = None;
+    for line in lines.take_while(|line| !line.is_empty()) {
+        let (name, value) = line.split_once(':').ok_or(BAD_REQUEST)?;
+        if name.eq_ignore_ascii_case("content-length") {
+            let value = value.trim();
+            if content_length.is_some() || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(BAD_REQUEST);
+            }
+            content_length = Some(value.parse::<usize>().unwrap_or(usize::MAX));
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(BAD_REQUEST);
+        } else if name.eq_ignore_ascii_case("authorization") {
+            if authorization.replace(value.trim()).is_some() {
+                return Err(BAD_REQUEST);
+            }
+        }
+    }
+    let content_length = content_length.unwrap_or(0);
+    if content_length > MAX_BODY_BYTES {
+        return Err("413 Payload Too Large");
+    }
+    if token.is_some_and(|token| authorization.and_then(|v| v.strip_prefix("Bearer ")) != Some(token)) {
+        return Err("401 Unauthorized");
+    }
+    Ok((format!("{method} {path}"), content_length))
 }
 
 pub async fn serve(state: Arc<McpState>, bind: SocketAddr) -> anyhow::Result<()> {
     let listener = TcpListener::bind(bind).await?;
     info!(%bind, "melissacyber MCP/worker server up");
     loop {
-        let (mut sock, _) = listener.accept().await?;
+        let (sock, _) = listener.accept().await?;
         let st = state.clone();
-        tokio::spawn(async move {
-            let Some((path, headers, body)) = read_http(&mut sock).await else { return };
-            // Bearer auth when a token is configured.
-            if let Some(t) = &st.token {
-                let ok = headers.iter().any(|(k, v)| {
-                    k.eq_ignore_ascii_case("authorization")
-                        && v.trim() == format!("Bearer {t}")
-                });
-                if !ok {
-                    let resp = "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n";
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                    return;
-                }
+        tokio::spawn(async move { serve_connection(sock, &st).await });
+    }
+}
+
+async fn serve_connection(sock: impl AsyncRead + AsyncWrite + Unpin, st: &McpState) {
+    let mut sock = BufReader::new(sock);
+    let deadline = Instant::now() + READ_TIMEOUT;
+    let request = timeout_at(deadline, async {
+        let (path, len) = read_head(&mut sock, st.token.as_deref()).await?;
+        let mut body = vec![0; len];
+        sock.read_exact(&mut body).await.map_err(|_| BAD_REQUEST)?;
+        Ok((path, body))
+    }).await;
+    let (status, out) = match request {
+        Ok(Ok((path, body))) => dispatch(st, &path, &body).await,
+        Ok(Err(status)) => (status, String::new()),
+        Err(_) => ("408 Request Timeout", String::new()),
+    };
+    let resp = format!(
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{out}",
+        out.len()
+    );
+    let _ = timeout_at(Instant::now() + READ_TIMEOUT, sock.write_all(resp.as_bytes())).await;
+}
+
+async fn dispatch(st: &McpState, path: &str, body: &[u8]) -> (&'static str, String) {
+    match path {
+        // ---- MCP JSON-RPC ----
+        p if p.ends_with("/mcp") || p == "POST /" || p == "GET /" => {
+            match serde_json::from_slice::<Value>(body) {
+                Ok(req) => ("200 OK", handle_rpc(st, &req).await.to_string()),
+                Err(_) => (BAD_REQUEST, r#"{"error":"bad RPC json"}"#.into()),
             }
-            let (status, out): (&str, String) = match path.as_str() {
-                // ---- MCP JSON-RPC ----
-                p if p.ends_with("/mcp") || p == "POST /" || p == "GET /" => match serde_json::from_str::<Value>(&body) {
-                    Ok(req) => {
-                        let resp = handle_rpc(&st, &req).await;
-                        ("200 OK", resp.to_string())
-                    }
-                    Err(e) => ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
-                },
-                // ---- worker job queue ----
-                p if p.starts_with("POST /jobs") => {
-                    if let Ok(v) = serde_json::from_str::<Value>(&body) {
-                        st.jobs.lock().unwrap().push_back(v);
-                        ("200 OK", r#"{"queued":true}"#.into())
-                    } else {
-                        ("400 Bad Request", r#"{"error":"bad job json"}"#.into())
-                    }
-                }
-                p if p.starts_with("GET /jobs") => {
-                    match st.jobs.lock().unwrap().pop_front() {
-                        Some(j) => ("200 OK", j.to_string()),
-                        None => ("204 No Content", "".into()),
-                    }
-                }
-                p if p.starts_with("POST /results") => {
-                    if let Ok(v) = serde_json::from_str::<Value>(&body) {
-                        st.results.lock().unwrap().push(v);
-                    }
-                    ("200 OK", r#"{"stored":true}"#.into())
-                }
-                p if p.ends_with("/results/list") => {
-                    let r = st.results.lock().unwrap();
-                    ("200 OK", serde_json::to_string(&*r).unwrap())
-                }
-                _ => ("404 Not Found", r#"{"error":"not found"}"#.into()),
+        }
+        // ---- worker job queue ----
+        p if p.starts_with("POST /jobs") => {
+            let Ok(v) = serde_json::from_slice::<Value>(body) else {
+                return (BAD_REQUEST, r#"{"error":"bad job json"}"#.into());
             };
-            let resp = format!(
-                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{out}",
-                out.len()
+            let mut jobs = st.jobs.lock().unwrap();
+            if jobs.len() >= MAX_STORED_ITEMS {
+                return ("503 Service Unavailable", r#"{"error":"job queue full"}"#.into());
+            }
+            jobs.push_back(v);
+            ("200 OK", r#"{"queued":true}"#.into())
+        }
+        p if p.starts_with("GET /jobs") => match st.jobs.lock().unwrap().pop_front() {
+            Some(j) => ("200 OK", j.to_string()),
+            None => ("204 No Content", String::new()),
+        },
+        p if p.starts_with("POST /results") => {
+            let Ok(v) = serde_json::from_slice::<Value>(body) else {
+                return (BAD_REQUEST, r#"{"error":"bad result json"}"#.into());
+            };
+            let mut results = st.results.lock().unwrap();
+            if results.len() >= MAX_STORED_ITEMS {
+                return ("503 Service Unavailable", r#"{"error":"result store full"}"#.into());
+            }
+            results.push(v);
+            ("200 OK", r#"{"stored":true}"#.into())
+        }
+        p if p.ends_with("/results/list") => {
+            let r = st.results.lock().unwrap();
+            ("200 OK", serde_json::to_string(&*r).unwrap())
+        }
+        _ => ("404 Not Found", r#"{"error":"not found"}"#.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> McpState {
+        McpState {
+            allow: Allowlist::new(&[]),
+            validators: Arc::new(ValidatorRegistry::default()),
+            oob: OobStore::default(),
+            oob_base: String::new(),
+            jobs: Mutex::new(VecDeque::new()),
+            results: Mutex::new(Vec::new()),
+            token: Some("test-token".into()),
+        }
+    }
+
+    async fn exchange(st: &McpState, request: &str) -> String {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let browser = async {
+            client.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            response
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(serve_connection(server, st), browser).1
+        }).await.expect("server must answer without waiting for more bytes")
+    }
+
+    #[tokio::test]
+    async fn rejected_headers_do_not_wait_for_request_body() {
+        let st = state();
+        let oversized = format!(
+            "POST /jobs HTTP/1.1\r\nAuthorization: Bearer test-token\r\nContent-Length: {}\r\n\r\n",
+            MAX_BODY_BYTES + 1,
+        );
+        assert!(exchange(&st, &oversized).await.starts_with("HTTP/1.1 413"));
+        let unauthorized = "POST /jobs HTTP/1.1\r\nAuthorization: Bearer wrong\r\nContent-Length: 2\r\n\r\n";
+        assert!(exchange(&st, unauthorized).await.starts_with("HTTP/1.1 401"));
+        assert!(st.jobs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn malformed_results_are_not_stored_and_stores_are_bounded() {
+        let st = state();
+        let malformed = "POST /results HTTP/1.1\r\nAuthorization: Bearer test-token\r\nContent-Length: 1\r\n\r\n{";
+        assert!(exchange(&st, malformed).await.starts_with("HTTP/1.1 400"));
+        assert!(st.results.lock().unwrap().is_empty());
+        st.results.lock().unwrap().resize(MAX_STORED_ITEMS, Value::Null);
+        st.jobs.lock().unwrap().resize(MAX_STORED_ITEMS, Value::Null);
+        for path in ["/jobs", "/results"] {
+            let request = format!(
+                "POST {path} HTTP/1.1\r\nAuthorization: Bearer test-token\r\nContent-Length: 2\r\n\r\n{{}}"
             );
-            let _ = sock.write_all(resp.as_bytes()).await;
-        });
+            assert!(exchange(&st, &request).await.starts_with("HTTP/1.1 503"));
+        }
+        assert_eq!(st.results.lock().unwrap().len(), MAX_STORED_ITEMS);
+        assert_eq!(st.jobs.lock().unwrap().len(), MAX_STORED_ITEMS);
     }
 }

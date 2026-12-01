@@ -14,16 +14,32 @@
 use serde_json::{json, Value};
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
+use tokio::time::{timeout, Duration};
+
+const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_STDOUT_LINE_BYTES: usize = 1024 * 1024;
+
+async fn read_stdout_line(stdout: &mut (impl AsyncBufRead + Unpin), line: &mut Vec<u8>) -> anyhow::Result<()> {
+    line.clear();
+    let n = stdout.take(MAX_STDOUT_LINE_BYTES as u64 + 1).read_until(b'\n', line).await?;
+    if n > MAX_STDOUT_LINE_BYTES {
+        anyhow::bail!("mcp server stdout line exceeds size limit");
+    }
+    if n == 0 || !line.ends_with(b"\n") {
+        anyhow::bail!("mcp server closed stdout");
+    }
+    Ok(())
+}
 
 pub struct McpClient {
-    #[allow(dead_code)]
-    child: Child, // keepalive — dropping the child kills the server
+    child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
+    closed: bool,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -47,6 +63,7 @@ impl McpClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .spawn()?;
         let stdin = child
             .stdin
@@ -61,6 +78,7 @@ impl McpClient {
             stdin,
             stdout: BufReader::new(stdout),
             next_id: 1,
+            closed: false,
         };
         // MCP handshake: initialize, then notifications/initialized.
         let init = c
@@ -76,7 +94,7 @@ impl McpClient {
         if init.is_null() {
             anyhow::bail!("empty initialize response");
         }
-        c.notify("notifications/initialized", json!({})).await?;
+        timeout(RPC_TIMEOUT, c.notify("notifications/initialized", json!({}))).await??;
         Ok(c)
     }
 
@@ -94,6 +112,24 @@ impl McpClient {
     /// responses are skipped until the matching id arrives; bounded so a
     /// hung server cannot stall the engagement forever.
     pub async fn rpc(&mut self, method: &str, params: Value) -> anyhow::Result<Value> {
+        if self.closed {
+            anyhow::bail!("mcp server connection is closed");
+        }
+        match timeout(RPC_TIMEOUT, self.rpc_inner(method, params)).await {
+            Ok(result) => result,
+            Err(_) => {
+                self.close();
+                anyhow::bail!("mcp RPC timed out");
+            }
+        }
+    }
+
+    fn close(&mut self) {
+        self.closed = true;
+        let _ = self.child.start_kill();
+    }
+
+    async fn rpc_inner(&mut self, method: &str, params: Value) -> anyhow::Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
         let msg = serde_json::to_string(&json!({
@@ -102,19 +138,13 @@ impl McpClient {
         self.stdin.write_all(msg.as_bytes()).await?;
         self.stdin.write_all(b"\n").await?;
         self.stdin.flush().await?;
-        let mut line = String::new();
+        let mut line = Vec::new();
         for _ in 0..64 {
-            line.clear();
-            let n = tokio::time::timeout(
-                std::time::Duration::from_secs(30),
-                self.stdout.read_line(&mut line),
-            )
-            .await
-            .map_err(|_| anyhow::anyhow!("mcp server read timeout"))??;
-            if n == 0 {
-                anyhow::bail!("mcp server closed stdout");
+            if let Err(err) = read_stdout_line(&mut self.stdout, &mut line).await {
+                self.close();
+                return Err(err);
             }
-            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            let Ok(v) = serde_json::from_slice::<Value>(&line) else {
                 continue;
             };
             if v.get("id").and_then(|i| i.as_u64()) != Some(id) {
@@ -269,5 +299,23 @@ for line in sys.stdin:
         assert_eq!(tools[0]["name"], "ping");
         let r = client.call_tool("ping", json!({"x": "42"})).await.unwrap();
         assert!(r.to_string().contains("pong:42"));
+    }
+
+    #[tokio::test]
+    async fn stdout_line_is_rejected_before_the_newline_or_eof() {
+        let (mut source, reader) = tokio::io::duplex(8192);
+        let mut reader = BufReader::new(reader);
+        let bytes = vec![b'x'; MAX_STDOUT_LINE_BYTES + 1];
+        let mut line = Vec::new();
+        let err = timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                result = read_stdout_line(&mut reader, &mut line) => result,
+                _ = async {
+                    source.write_all(&bytes).await.unwrap();
+                    std::future::pending::<()>().await;
+                } => unreachable!(),
+            }
+        }).await.unwrap().unwrap_err();
+        assert_eq!(err.to_string(), "mcp server stdout line exceeds size limit");
     }
 }
