@@ -439,15 +439,16 @@ pub(crate) async fn confirm_generic_replay(
     if candidates.is_empty() {
         return Verdict::NeedsRetry { reason: "evidence missing expect/marker".into() };
     }
+    let method = f.evidence["request"]["method"].as_str().unwrap_or("GET");
+    if !method.eq_ignore_ascii_case("GET") {
+        return Verdict::NeedsRetry {
+            reason: "generic replay limited to GET to avoid repeated state changes".into(),
+        };
+    }
     let rep = match replay_exploit_request(probe, f).await {
         Ok(rep) => rep,
         Err(reason) => return Verdict::NeedsRetry { reason },
     };
-    if !rep.method.eq_ignore_ascii_case("GET") {
-        return Verdict::NeedsRetry {
-            reason: "generic replay control limited to GET to avoid repeated state changes".into(),
-        };
-    }
     let placement = f.evidence["in"]
         .as_str()
         .or_else(|| f.evidence["request"]["in"].as_str())
@@ -611,14 +612,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn generic_replay_needs_retry_without_sending_non_get_control() {
+    async fn generic_replay_needs_retry_without_sending_non_get_requests() {
         let (verdict, requests) = generic_replay_with_fixture("POST").await;
         assert!(matches!(
             verdict,
             Verdict::NeedsRetry { reason }
-                if reason == "generic replay control limited to GET to avoid repeated state changes"
+                if reason == "generic replay limited to GET to avoid repeated state changes"
         ));
-        assert_eq!(requests, ["POST /?item=test HTTP/1.1"]);
+        assert!(requests.is_empty(), "unexpected requests: {requests:?}");
     }
 
     #[test]
