@@ -10,7 +10,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: cargo test
-        run: cargo test
+        run: cargo test --workspace
 
   pentest:
     runs-on: ubuntu-latest
