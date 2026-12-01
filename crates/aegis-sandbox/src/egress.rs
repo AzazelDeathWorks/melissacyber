@@ -23,7 +23,10 @@ pub struct Allowlist {
 impl Allowlist {
     pub fn new(entries: &[String]) -> Self {
         Self {
-            hosts: entries.iter().map(|e| e.to_ascii_lowercase()).collect(),
+            hosts: entries.iter().map(|entry| {
+                parse_ipv6_literal(entry)
+                    .map_or_else(|| entry.to_ascii_lowercase(), |ip| ip.to_string())
+            }).collect(),
             networks: entries.iter().filter_map(|entry| entry.parse().ok()).collect(),
         }
     }
@@ -33,10 +36,8 @@ impl Allowlist {
     /// trailing-dot FQDNs, percent-encoded hosts.
     pub fn normalize(host: &str) -> String {
         let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
-        let h = h.trim_start_matches('[').trim_end_matches(']').to_string();
-        // ::1 and friends -> 127.0.0.1
-        if h == "::1" || h == "0:0:0:0:0:0:0:1" {
-            return "127.0.0.1".into();
+        if let Some(ip) = parse_ipv6_literal(&h) {
+            return ip.to_string();
         }
         // IPv4 in weird notations: dotless int, hex/octal per-octet, short forms.
         let mut octets: Vec<u64> = vec![];
@@ -90,14 +91,16 @@ impl Allowlist {
     }
 
     pub fn allows(&self, host: &str) -> bool {
-        let literal = match host.strip_prefix('[').and_then(|host| host.strip_suffix(']')) {
-            Some(host) => host.parse::<Ipv6Addr>().ok().map(IpAddr::V6),
-            None => host.parse::<IpAddr>().ok(),
-        };
+        let h = Self::normalize(host);
+        // An IPv4-mapped IPv6 socket would actually connect over IPv4.
+        if h.parse::<Ipv6Addr>().is_ok_and(|ip| ip.to_ipv4_mapped().is_some()) {
+            return false;
+        }
+        let literal = parse_ipv6_literal(host).map(IpAddr::V6)
+            .or_else(|| host.parse().ok());
         if literal.is_some_and(|ip| self.networks.iter().any(|network| network.contains(&ip))) {
             return true;
         }
-        let h = Self::normalize(host);
         if self.hosts.contains(&h) {
             return true;
         }
@@ -105,6 +108,13 @@ impl Allowlist {
             rule.starts_with('.') && (h.ends_with(rule) || h == &rule[1..])
         })
     }
+}
+
+fn parse_ipv6_literal(host: &str) -> Option<Ipv6Addr> {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+        .parse().ok()
 }
 
 fn parse_authority(authority: &str, default_port: u16) -> Option<(&str, u16)> {
@@ -202,7 +212,7 @@ async fn handle(mut client: TcpStream, allow: &Allowlist) -> anyhow::Result<()> 
             .await?;
         return Ok(());
     }
-    let mut upstream = TcpStream::connect((host_only, port)).await?;
+    let mut upstream = connect_upstream(host_only, port).await?;
     upstream.write_all(&buf[..n]).await?;
     let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     Ok(())
@@ -222,7 +232,7 @@ async fn tunnel(
             .await?;
         return Ok(());
     }
-    let mut upstream = TcpStream::connect((host, port)).await?;
+    let mut upstream = connect_upstream(host, port).await?;
     if ack {
         client
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -230,6 +240,14 @@ async fn tunnel(
     }
     let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     Ok(())
+}
+
+async fn connect_upstream(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    if let Ok(ip) = Allowlist::normalize(host).parse::<IpAddr>() {
+        TcpStream::connect(SocketAddr::new(ip, port)).await
+    } else {
+        TcpStream::connect((host, port)).await
+    }
 }
 
 #[cfg(test)]
