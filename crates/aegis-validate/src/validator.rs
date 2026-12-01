@@ -443,6 +443,11 @@ pub(crate) async fn confirm_generic_replay(
         Ok(rep) => rep,
         Err(reason) => return Verdict::NeedsRetry { reason },
     };
+    if !rep.method.eq_ignore_ascii_case("GET") {
+        return Verdict::NeedsRetry {
+            reason: "generic replay control limited to GET to avoid repeated state changes".into(),
+        };
+    }
     let placement = f.evidence["in"]
         .as_str()
         .or_else(|| f.evidence["request"]["in"].as_str())
@@ -603,6 +608,17 @@ mod tests {
                 if reason == "replay marker present in both exploit and equivalent control — cannot distinguish"
         ));
         assert_eq!(requests, ["GET /?item=test HTTP/1.1", "GET /?item=aegisbenign00 HTTP/1.1"]);
+    }
+
+    #[tokio::test]
+    async fn generic_replay_needs_retry_without_sending_non_get_control() {
+        let (verdict, requests) = generic_replay_with_fixture("POST").await;
+        assert!(matches!(
+            verdict,
+            Verdict::NeedsRetry { reason }
+                if reason == "generic replay control limited to GET to avoid repeated state changes"
+        ));
+        assert_eq!(requests, ["POST /?item=test HTTP/1.1"]);
     }
 
     #[test]
