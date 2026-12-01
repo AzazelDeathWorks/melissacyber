@@ -75,6 +75,9 @@ fn to_wire(m: &Message) -> Value {
 
 fn from_wire(v: &Value) -> Result<Message, ProviderError> {
     let msg = &v["choices"][0]["message"];
+    if !msg.is_object() {
+        return Err(ProviderError::Unavailable("completion is missing choices[0].message".into()));
+    }
     let mut tool_calls = vec![];
     if let Some(calls) = msg["tool_calls"].as_array() {
         for c in calls {
@@ -88,9 +91,13 @@ fn from_wire(v: &Value) -> Result<Message, ProviderError> {
             });
         }
     }
+    let content = msg["content"].as_str().unwrap_or("");
+    if content.trim().is_empty() && tool_calls.is_empty() {
+        return Err(ProviderError::Unavailable("completion message is empty".into()));
+    }
     Ok(Message {
         role: Role::Assistant,
-        content: msg["content"].as_str().unwrap_or("").to_string(),
+        content: content.to_string(),
         tool_calls,
         tool_call_id: None,
     })
@@ -154,11 +161,40 @@ impl LlmProvider for OpenAiProvider {
             )));
         }
         let message = from_wire(&v)?;
-        let usage = v["usage"].clone();
+        let usage = &v["usage"];
+        let input_tokens = usage["prompt_tokens"].as_u64();
+        let output_tokens = usage["completion_tokens"].as_u64();
+        if input_tokens.is_none() || output_tokens.is_none() {
+            tracing::warn!(
+                provider = %self.name,
+                missing_input_tokens = input_tokens.is_none(),
+                missing_output_tokens = output_tokens.is_none(),
+                "completion token accounting is incomplete"
+            );
+        }
         Ok(Completion {
             message,
-            input_tokens: usage["prompt_tokens"].as_u64().unwrap_or(0),
-            output_tokens: usage["completion_tokens"].as_u64().unwrap_or(0),
+            input_tokens: input_tokens.unwrap_or(0),
+            output_tokens: output_tokens.unwrap_or(0),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_responses_without_a_usable_message() {
+        for body in [
+            r#"{"choices":[]}"#,
+            r#"{"choices":[{"finish_reason":"stop"}]}"#,
+            r#"{"choices":[{"message":{"content":" ","tool_calls":[]}}]}"#,
+        ] {
+            let value = serde_json::from_str(body).unwrap();
+            assert!(matches!(from_wire(&value), Err(ProviderError::Unavailable(_))));
+        }
+        let valid = json!({"choices":[{"message":{"content":"done"}}]});
+        assert_eq!(from_wire(&valid).unwrap().content, "done");
     }
 }
