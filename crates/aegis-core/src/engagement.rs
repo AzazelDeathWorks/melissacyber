@@ -415,6 +415,7 @@ pub async fn run_engagement(
     // reward the prompt variant that produced them in the right context.
     let variant_map = Arc::new(Mutex::new(std::collections::HashMap::<String, (String, String)>::new()));
     let mut handles = vec![];
+    let attempted_jobs = Arc::new(Mutex::new(HashSet::new()));
     let mut solver_runs = 0usize;
     // Escalate-on-stuck (difficulty-aware routing): a solver that hits the
     // turn cap without ever submitting gets one retry on the role's
@@ -509,9 +510,12 @@ pub async fn run_engagement(
             let policy = ctx.policy.clone();
             let route_for_task = route_key.clone();
             let esc = esc_solver.clone();
+            let attempted = attempted_jobs.clone();
+            let coverage_key = crate::variant::seen_key(*class, &task.url, &param.name);
             handles.push(tokio::spawn(async move {
                 let _p = permit.acquire().await.unwrap();
                 let mut r = run_agent(provider, &reg, "solver", sys.clone(), objective.clone(), turns, spend.clone(), price, policy.as_deref()).await;
+                attempted.lock().unwrap().insert(coverage_key);
                 let stuck = matches!(&r, Ok(o) if o.finished_reason == "max_turns" && !o.saw_submit);
                 if stuck {
                     if let Some(escp) = esc {
@@ -1092,8 +1096,9 @@ pub async fn run_engagement(
             })
             .collect();
         let kg = ctx.kg.lock().unwrap();
-        let state = crate::state::encode_state(&kg, &tested, &v, 10);
-        (crate::state::render_for_solver(&state), crate::state::render(&state))
+        let solver_state = crate::state::encode_state(&kg, &tested, &v, 10);
+        let report_state = crate::state::encode_state(&kg, &attempted_jobs.lock().unwrap(), &v, 10);
+        (crate::state::render_for_solver(&solver_state), crate::state::render(&report_state))
     };
     for objective in follow_ups.iter().take(4) {
         if solver_runs >= ctx.budget.max_agents || ctx.budget.exhausted() {
