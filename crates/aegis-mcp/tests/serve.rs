@@ -33,7 +33,7 @@ async fn mcp_and_worker_queue_roundtrip() {
         oob,
         oob_base: "http://127.0.0.1:9".into(),
         jobs: Mutex::new(Default::default()),
-        results: Mutex::new(vec![]),
+        results: Mutex::default(),
         token: None,
     });
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

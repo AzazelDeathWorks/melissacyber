@@ -863,10 +863,10 @@ pub async fn serve(port: u16, _mcp: bool, bind: &str, token: Option<String>) -> 
         oob: oob_store,
         oob_base,
         jobs: std::sync::Mutex::new(std::collections::VecDeque::new()),
-        results: std::sync::Mutex::new(vec![]),
+        results: std::sync::Mutex::default(),
         token,
     });
-    println!("melissacyber server on {bind}:{port} — POST /mcp (JSON-RPC), POST/GET /jobs, POST /results, GET /results (drain)");
+    println!("melissacyber server on {bind}:{port} — POST /mcp (JSON-RPC), POST/GET /jobs, POST/GET /results, POST /results/ack");
     aegis_mcp::serve(state, SocketAddr::new(bind_ip, port)).await
 }
 
