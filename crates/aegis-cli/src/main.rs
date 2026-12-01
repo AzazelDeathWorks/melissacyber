@@ -105,7 +105,7 @@ enum Cmd {
         #[arg(long)]
         token: Option<String>,
     },
-    /// Run as a distributed worker (Faz 3).
+    /// Poll as a distributed worker; jobs are refused until policy enforcement is wired.
     Worker {
         #[arg(long)]
         controller: Option<String>,

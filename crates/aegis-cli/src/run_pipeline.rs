@@ -882,16 +882,10 @@ fn scope_allow_or_default() -> Vec<String> {
         .unwrap_or_else(|| vec!["127.0.0.1".into(), "localhost".into()])
 }
 
-/// `aegis worker` — poll the controller, run each job as a real solver
-/// loop (provider + tools + validators), post verdicts back.
-/// Job: {"objective": str, "allow": ["host",...], "turns": n}
+/// Poll the controller and refuse work until worker policy enforcement is wired.
 pub async fn worker(controller: Option<String>) -> anyhow::Result<()> {
     let ctl = controller.unwrap_or_else(|| "http://127.0.0.1:7420".into());
     let client = reqwest::Client::new();
-    let provider_for = env_provider_for().ok();
-    if provider_for.is_none() {
-        eprintln!("warning: no provider configured — worker will report errors");
-    }
     println!("worker -> {ctl} (Ctrl+C to stop)");
     loop {
         let resp = client.get(format!("{ctl}/jobs")).send().await;
@@ -905,7 +899,7 @@ pub async fn worker(controller: Option<String>) -> anyhow::Result<()> {
                 let outcome = if objective.is_empty() {
                     json!({"status": "empty_job"})
                 } else {
-                    match run_worker_job(&job, &objective, provider_for.as_ref()).await {
+                    match run_worker_job(&job) {
                         Ok(v) => v,
                         Err(e) => json!({"status": "error", "error": e.to_string()}),
                     }
@@ -924,90 +918,20 @@ pub async fn worker(controller: Option<String>) -> anyhow::Result<()> {
     }
 }
 
-/// Execute one queued job end-to-end: solver loop -> findings ->
-/// deterministic validation -> verdicts.
-async fn run_worker_job(
-    job: &serde_json::Value,
-    objective: &str,
-    provider_for: Option<&ProviderFor>,
-) -> anyhow::Result<serde_json::Value> {
-    let Some(pf) = provider_for else {
-        anyhow::bail!("no provider configured on this worker");
-    };
-    let Some(provider) = pf("solver") else {
-        anyhow::bail!("no provider for role 'solver'");
-    };
-    let allow = Allowlist::new(
-        &job["allow"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>())
-            .unwrap_or_else(|| vec!["127.0.0.1".into(), "localhost".into()]),
-    );
-    let (findings_tx, mut findings_rx) = mpsc::channel(64);
-    let spend = Arc::new(Mutex::new(Spend::default()));
-    let backend: Arc<dyn SandboxBackend> = Arc::new(HostBackend);
-    let handle = backend
-        .provision(&SandboxSpec {
-            backend: BackendKind::Docker,
-            image: "host".into(),
-            cpus: 1,
-            mem_mb: 512,
-            mounts: vec![],
-            egress_allow: vec![],
-        })
-        .await?;
-    let registry = Arc::new(ToolRegistry::default());
-    registry.register(Arc::new(TerminalTool { backend: backend.clone(), handle: handle.clone() }));
-    registry.register(Arc::new(HttpTool {
-        client: reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?,
-        allow: allow.clone(),
-        limiter: None,
-        session: Arc::new(Mutex::new(aegis_sandbox::SessionStore::default())),
-    }));
-    registry.register(Arc::new(ScopeCheckTool { allow: allow.clone() }));
-    registry.register(Arc::new(ValidatorSubmitTool { tx: findings_tx }));
-    let turns = job["turns"].as_u64().unwrap_or(12) as u32;
-    let outcome = aegis_core::run_agent(
-        provider,
-        &registry,
-        "solver",
-        format!("You are a melissacyber worker solver. {}", objective),
-        objective.to_string(),
-        turns,
-        spend,
-        None,
-        None,
-    )
-    .await?;
-    drop(registry);
-    // Validate whatever the solver submitted.
-    let _oob = OobStore::default();
-    let mut validators = ValidatorRegistry::default();
-    let probe = ProbeClient::new(None)?.with_allow(allow);
-    validators.register(Arc::new(SqliValidator { probe: probe.clone() }));
-    validators.register(Arc::new(XssValidator { probe: probe.clone() }));
-    validators.register(Arc::new(CmdInjectionValidator { probe: probe.clone() }));
-    validators.register(Arc::new(SstiValidator { probe: probe.clone() }));
-    validators.register(Arc::new(FilePathValidator { probe: probe.clone() }));
-    validators.register(Arc::new(ReplayValidator { probe }));
-    let mut verdicts = vec![];
-    while let Ok(f) = findings_rx.try_recv() {
-        if let Some(v) = validators.get(&f.class) {
-            let verdict = v.validate(&f).await;
-            verdicts.push(json!({
-                "title": f.title, "class": format!("{:?}", f.class),
-                "verdict": format!("{:?}", verdict),
-            }));
-        }
+fn run_worker_job(_job: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    anyhow::bail!("worker refuses: enforcement not wired")
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+
+    #[test]
+    fn worker_refuses_job_without_enforcement() {
+        let job = json!({"objective": "test job", "allow": ["127.0.0.1"], "turns": 1});
+        let err = run_worker_job(&job).unwrap_err();
+        assert_eq!(err.to_string(), "worker refuses: enforcement not wired");
     }
-    Ok(json!({
-        "status": "done",
-        "turns": outcome.turns,
-        "finished": outcome.finished_reason,
-        "verdicts": verdicts,
-    }))
 }
 
 /// `aegis arena` — purple co-evolution (T9): attacker policy vs defender
