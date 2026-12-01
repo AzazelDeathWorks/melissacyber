@@ -2,6 +2,7 @@
 //! GET/POST/…, manual redirect following through the scope allowlist
 //! (a 302 off-target must NOT be followed silently).
 
+use aegis_sandbox::redirect::Redirect;
 use aegis_sandbox::{Allowlist, RateLimiter, SessionStore};
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -194,6 +195,8 @@ impl ProbeClient {
         body: Option<String>,
     ) -> anyhow::Result<ProbeResponse> {
         let mut url = reqwest::Url::parse(url)?;
+        let mut redirect = Redirect::new(method);
+        let mut body = body;
         let mut first = true;
         for hop in 0..6 {
             let host = url.host_str().unwrap_or("").to_string();
@@ -203,22 +206,19 @@ impl ProbeClient {
             if let Some(l) = &self.limiter {
                 l.wait().await;
             }
-            let m: reqwest::Method = if first {
-                method.parse().unwrap_or(reqwest::Method::GET)
-            } else {
-                reqwest::Method::GET // redirect follows are GET
-            };
             let start = Instant::now();
-            let mut req = self.client.request(m, url.clone());
+            let mut req = self.client.request(redirect.method(), url.clone());
             if first && !params.is_empty() {
                 req = req.query(params);
             }
             for (k, v) in headers {
-                req = req.header(k.as_str(), v.as_str());
+                if redirect.forward_header(k) {
+                    req = req.header(k.as_str(), v.as_str());
+                }
             }
             // Post-auth replay: inject stored session cookies when the
             // evidence did not set its own Cookie header.
-            let has_cookie = headers
+            let has_cookie = redirect.forward_header("cookie") && headers
                 .iter()
                 .any(|(k, _)| k.eq_ignore_ascii_case("cookie"));
             if !has_cookie {
@@ -230,10 +230,8 @@ impl ProbeClient {
                     req = req.header("cookie", ck);
                 }
             }
-            if first {
-                if let Some(b) = &body {
-                    req = req.body(b.clone());
-                }
+            if let Some(b) = &body {
+                req = req.body(b.clone());
             }
             let resp = req.send().await?;
             let status = resp.status().as_u16();
@@ -242,13 +240,13 @@ impl ProbeClient {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
                 .collect();
-            if (300..400).contains(&status) && hop < 5 {
-                if let Some(loc) = resp
+            if hop < 5 {
+                let loc = resp
                     .headers()
                     .get(reqwest::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                {
-                    url = url.join(loc)?;
+                    .and_then(|v| v.to_str().ok());
+                if let Some(next) = redirect.next(status, &url, loc, &mut body)? {
+                    url = next;
                     first = false;
                     continue;
                 }

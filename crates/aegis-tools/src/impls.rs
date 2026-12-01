@@ -4,6 +4,7 @@ use crate::registry::ToolRegistry;
 use crate::spec::{Tool, ToolError, ToolOutput, ToolSpec};
 use aegis_evidence::ArtifactStore;
 use aegis_kg::{KnowledgeGraph, Node, NodeKind};
+use aegis_sandbox::redirect::Redirect;
 use aegis_sandbox::{Allowlist, RateLimiter, SandboxBackend, SandboxHandle, SessionStore};
 use aegis_validate::{Finding, FindingClass, Severity};
 use serde_json::{json, Value};
@@ -108,7 +109,7 @@ impl Tool for HttpTool {
         if !self.allow.allows(host) {
             return Err(ToolError::ScopeViolation(host.into()));
         }
-        let method = args["method"].as_str().unwrap_or("GET").to_string();
+        let mut redirect = Redirect::new(args["method"].as_str().unwrap_or("GET"));
         let mut url = parsed;
         let mut body = args["body"].as_str().map(String::from);
         let mut hops = 0;
@@ -116,19 +117,16 @@ impl Tool for HttpTool {
             if let Some(l) = &self.limiter {
                 l.wait().await;
             }
-            let mut req = self.client.request(
-                method.parse().unwrap_or(reqwest::Method::GET),
-                url.clone(),
-            );
+            let mut req = self.client.request(redirect.method(), url.clone());
             if let Some(h) = args["headers"].as_object() {
                 for (k, v) in h {
-                    if let Some(vs) = v.as_str() {
+                    if let Some(vs) = v.as_str().filter(|_| redirect.forward_header(k)) {
                         req = req.header(k, vs);
                     }
                 }
             }
             // Inject stored session cookies unless caller set Cookie.
-            let has_cookie = args["headers"].as_object().map(|h| {
+            let has_cookie = redirect.forward_header("cookie") && args["headers"].as_object().map(|h| {
                 h.keys().any(|k| k.eq_ignore_ascii_case("cookie"))
             }).unwrap_or(false);
             if !has_cookie {
@@ -146,17 +144,17 @@ impl Tool for HttpTool {
                 req = req.body(b.clone());
             }
             let r = req.send().await.map_err(|e| ToolError::Sandbox(e.to_string()))?;
-            if !(300..400).contains(&r.status().as_u16()) || hops >= 6 {
+            if hops >= 5 {
                 break r;
             }
             let loc = r
                 .headers()
                 .get("location")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            let next = url
-                .join(loc)
-                .map_err(|e| ToolError::Sandbox(e.to_string()))?;
+                .and_then(|v| v.to_str().ok());
+            let Some(next) = redirect.next(r.status().as_u16(), &url, loc, &mut body)
+                .map_err(|e| ToolError::Sandbox(e.to_string()))? else {
+                break r;
+            };
             let nhost = next.host_str().unwrap_or("");
             if !self.allow.allows(nhost) {
                 return Err(ToolError::ScopeViolation(format!(
@@ -164,7 +162,6 @@ impl Tool for HttpTool {
                 )));
             }
             url = next;
-            body = None; // redirects replay as GET
             hops += 1;
         };
         let status = resp.status().as_u16();
