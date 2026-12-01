@@ -1,3 +1,4 @@
+use crate::SessionStore;
 use reqwest::{Method, Url};
 
 pub struct Redirect {
@@ -25,6 +26,13 @@ impl Redirect {
                 || !["content-length", "content-type", "content-encoding", "transfer-encoding", "trailer", "expect"]
                     .iter()
                     .any(|h| name.eq_ignore_ascii_case(h)))
+    }
+
+    pub fn stored_cookie<'a>(&self, url: &Url, session: &'a SessionStore) -> Option<&'a str> {
+        if !self.forward_header("cookie") {
+            return None;
+        }
+        session.cookies.get(url.host_str()?).map(String::as_str)
     }
 
     pub fn next(
@@ -68,6 +76,27 @@ impl Redirect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_cookie_never_crosses_an_origin_boundary() {
+        let start = Url::parse("https://example.com/").unwrap();
+        let mut session = SessionStore::default();
+        session.cookies.insert("example.com".into(), "session=fixture".into());
+        session.cookies.insert("other.example".into(), "other=fixture".into());
+        for location in [
+            "http://example.com/",
+            "https://example.com:8443/",
+            "https://other.example/",
+        ] {
+            let mut redirect = Redirect::new("GET");
+            let same = redirect.next(302, &start, Some("/same"), &mut None).unwrap().unwrap();
+            assert_eq!(redirect.stored_cookie(&same, &session), Some("session=fixture"));
+            let next = redirect.next(302, &same, Some(location), &mut None).unwrap().unwrap();
+            assert_eq!(redirect.stored_cookie(&next, &session), None);
+            redirect.next(302, &next, Some(start.as_str()), &mut None).unwrap();
+            assert_eq!(redirect.stored_cookie(&start, &session), None);
+        }
+    }
 
     #[test]
     fn cross_origin_redirect_never_restores_explicit_credentials_or_body() {

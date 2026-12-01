@@ -225,7 +225,7 @@ impl ProbeClient {
                 if let Some(ck) = self
                     .session
                     .as_ref()
-                    .and_then(|s| s.lock().unwrap().cookies.get(&host).cloned())
+                    .and_then(|s| redirect.stored_cookie(&url, &s.lock().unwrap()).map(str::to_owned))
                 {
                     req = req.header("cookie", ck);
                 }

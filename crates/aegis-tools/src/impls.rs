@@ -130,13 +130,7 @@ impl Tool for HttpTool {
                 h.keys().any(|k| k.eq_ignore_ascii_case("cookie"))
             }).unwrap_or(false);
             if !has_cookie {
-                if let Some(ck) = self
-                    .session
-                    .lock()
-                    .unwrap()
-                    .cookies
-                    .get(url.host_str().unwrap_or(""))
-                {
+                if let Some(ck) = redirect.stored_cookie(&url, &self.session.lock().unwrap()) {
                     req = req.header("cookie", ck);
                 }
             }
