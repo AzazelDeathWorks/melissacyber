@@ -17,7 +17,7 @@ pub struct Cdp {
     >,
     next_id: u64,
     child: Child,
-    profile_dir: std::path::PathBuf,
+    profile_dir: tempfile::TempDir,
     /// Console/log events observed while waiting for command replies.
     pub events: Vec<String>,
 }
@@ -25,8 +25,7 @@ pub struct Cdp {
 impl Cdp {
     /// Launch headless chrome and attach to the first page target.
     pub async fn launch(chrome: &str) -> Result<Self, String> {
-        let profile_dir =
-            std::path::PathBuf::from(format!("/tmp/aegis-steer-{}", uuid::Uuid::new_v4()));
+        let profile_dir = tempfile::Builder::new().prefix("aegis-steer-").tempdir().map_err(|e| e.to_string())?;
         let child = tokio::process::Command::new(chrome)
             .args([
                 "--headless=new",
@@ -34,16 +33,17 @@ impl Cdp {
                 "--no-sandbox",
                 "--remote-debugging-port=0",
                 "--disable-dev-shm-usage",
-                &format!("--user-data-dir={}", profile_dir.display()),
+                &format!("--user-data-dir={}", profile_dir.path().display()),
                 "about:blank",
             ])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
             .spawn()
             .map_err(|e| format!("chrome spawn: {e}"))?;
 
         // DevToolsActivePort file tells us the picked port.
-        let port_file = profile_dir.join("DevToolsActivePort");
+        let port_file = profile_dir.path().join("DevToolsActivePort");
         let deadline = Instant::now() + Duration::from_secs(8);
         let port = loop {
             if let Ok(txt) = std::fs::read_to_string(&port_file) {
@@ -183,8 +183,8 @@ impl Cdp {
             .map_err(|e| e.to_string())
     }
 
-    pub async fn close(mut self) {
-        let _ = self.child.kill().await;
-        let _ = std::fs::remove_dir_all(&self.profile_dir);
+    pub async fn close(mut self) -> Result<(),String> {
+        self.child.kill().await.map_err(|e| e.to_string())?;
+        self.profile_dir.close().map_err(|e| e.to_string())
     }
 }

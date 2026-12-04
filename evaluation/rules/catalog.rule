@@ -1,0 +1,1 @@
+alert http any any -> any any (http.uri.raw; content:"/search?"; content:"q=catalog"; sid:8000001; rev:1;)

@@ -865,10 +865,6 @@ pub async fn run_engagement(
                            pfk: &Arc<Mutex<usize>>,
                            ck: &Arc<Mutex<usize>>,
                            inf: &Arc<Mutex<usize>>| {
-            while set.len() >= 8 {
-                // can't await inside closure — caller drains
-                break;
-            }
             set.spawn(handle(
                 f,
                 validators.clone(),

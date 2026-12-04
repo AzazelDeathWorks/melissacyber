@@ -1,4 +1,6 @@
+pub mod evidence_worker;
 pub mod atomic;
+pub mod header_case;
 pub mod init_wizard;
 pub mod run_pipeline;
 

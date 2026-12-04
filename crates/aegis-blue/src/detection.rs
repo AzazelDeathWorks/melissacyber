@@ -50,102 +50,65 @@ pub fn payload_signature(f: &Finding) -> String {
     }
 }
 
-fn yaml_sq(s: &str) -> String {
-    s.replace('\'', "''")
+fn path(f: &Finding) -> String {
+    let url = f.evidence["url"].as_str().or_else(|| f.evidence["request"]["url"].as_str());
+    url.and_then(|s| reqwest::Url::parse(s).ok()).map(|u| u.path().to_owned()).unwrap_or_default()
 }
 
-/// Build a Sigma webserver-log rule matching the attack's request shape.
-/// Three contains-patterns: path + param + payload signature — a hit
-/// means the attack itself, not just use of the endpoint.
+fn rule_id(f: &Finding, format: &[u8]) -> Uuid {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(f.id.as_bytes());
+    hash.update(format);
+    let bytes: [u8; 32] = hash.finalize().into();
+    let mut id = [0; 16];
+    id.copy_from_slice(&bytes[..16]);
+    uuid::Builder::from_custom_bytes(id).into_uuid()
+}
+
 pub fn sigma_for(f: &Finding) -> DetectionRule {
-    let url = f.evidence["url"]
-        .as_str()
-        .or_else(|| f.evidence["request"]["url"].as_str())
-        .unwrap_or("");
-    let param = f.evidence["param"].as_str().unwrap_or("");
-    let path = reqwest::Url::parse(url)
-        .map(|u| u.path().to_string())
-        .unwrap_or_else(|_| url.to_string());
-    let class = format!("{:?}", f.class).to_lowercase();
+    use serde_json::json;
+    let id = rule_id(f,b"sigma");
     let attck = vec![technique(f.class).to_string()];
-    let sig = payload_signature(f);
-    let sig_line = if sig.is_empty() {
-        String::new()
-    } else {
-        format!("    cs-uri-query|contains: '{}'\n", yaml_sq(&sig))
-    };
-    let content = format!(
-        "title: melissacyber {class} on {path}\n\
-         id: {id}\n\
-         status: experimental\n\
-         description: Auto-generated from verified finding — {title}\n\
-         logsource:\n  category: webserver\n\
-         detection:\n  selection:\n    cs-uri|contains: '{path}'\n    cs-uri-query|contains: '{param}'\n{sig_line}  condition: selection\n\
-         level: high\n\
-         tags:\n  - {tech}\n",
-        class = class,
-        path = path,
-        id = Uuid::new_v4(),
-        title = f.title,
-        param = param,
-        sig_line = sig_line,
-        tech = attck[0],
-    );
-    DetectionRule {
-        id: Uuid::new_v4(),
-        finding_id: f.id,
-        format: RuleFormat::Sigma,
-        attck,
-        content,
-    }
+    let mut selection = json!({"cs-uri-stem":path(f)});
+    let terms: Vec<_> = [f.evidence["param"].as_str().unwrap_or_default().to_owned(),payload_signature(f)].into_iter().filter(|s| !s.is_empty()).collect();
+    if !terms.is_empty() { selection["cs-uri-query|contains|all"] = json!(terms); }
+    let document = json!({
+        "title":format!("MelissaCyber {:?} HTTP request", f.class), "id":id,
+        "status":"experimental", "level":"high", "tags":attck,
+        "logsource":{"category":"webserver"},
+        "detection":{"selection":selection,"condition":"selection"}
+    });
+    // The document only contains serializable JSON primitives.
+    let content = serde_yaml::to_string(&document).expect("JSON document serializes to YAML");
+    DetectionRule { id, finding_id:f.id, format: RuleFormat::Sigma, attck, content }
 }
 
-/// Suricata network rule for the same attack — detection-as-code beyond
-/// the SIEM: fires on the wire, not just in webserver logs.
 pub fn suricata_for(f: &Finding) -> DetectionRule {
-    let url = f.evidence["url"]
-        .as_str()
-        .or_else(|| f.evidence["request"]["url"].as_str())
-        .unwrap_or("");
-    let path = reqwest::Url::parse(url)
-        .map(|u| u.path().to_string())
-        .unwrap_or_else(|_| url.to_string());
-    let class = format!("{:?}", f.class).to_lowercase();
-    let sig = payload_signature(f);
-    let sig_clause = if sig.is_empty() {
-        String::new()
-    } else {
-        format!(" content:\"{}\"; http_uri;", sig.replace('"', "").replace(';', ""))
-    };
     let sid = 8_000_000 + (f.id.as_u128() % 999_999) as u32;
-    let content = format!(
-        "alert http any any -> any any (msg:\"melissacyber {class} on {path}\"; flow:established,to_server; content:\"{path}\"; http_uri;{sig_clause} sid:{sid}; rev:1;)",
-    );
-    DetectionRule {
-        id: Uuid::new_v4(),
-        finding_id: f.id,
-        format: RuleFormat::Suricata,
-        attck: vec![technique(f.class).to_string()],
-        content,
+    let mut content = String::from("alert http any any -> any any (http.uri.raw;");
+    for s in [path(f),payload_signature(f)].iter().filter(|s| !s.is_empty()) {
+        let literal = if s.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)) {
+            s.clone()
+        } else {
+            let hex: Vec<_> = s.bytes().map(|b| format!("{b:02x}")).collect();
+            format!("|{}|", hex.join(" "))
+        };
+        content.push_str(&format!(" content:\"{literal}\";"));
     }
+    content.push_str(&format!(" sid:{sid}; rev:1;)"));
+    DetectionRule { id:rule_id(f,b"suricata"),finding_id:f.id,format:RuleFormat::Suricata,attck:vec![technique(f.class).into()],content }
 }
 
-/// Evaluate the generated rule against a request (url) — the replay
-/// matcher. Returns true when the rule would fire.
+/// Compatibility adapter for URL-only callers. Only request fields are available.
 pub fn sigma_matches(rule: &DetectionRule, request_url: &str) -> bool {
-    // Parse every `|contains` pattern out of the rule body: content between
-    // the first and last quote, yaml single-quote doubling undone — payload
-    // signatures can themselves contain quotes.
-    let patterns: Vec<String> = rule
-        .content
-        .lines()
-        .filter(|l| l.contains("|contains:"))
-        .filter_map(|l| {
-            let after = l.split("|contains:").nth(1)?.trim().to_string();
-            let after = after.strip_prefix('\'')?;
-            let end = after.rfind('\'')?;
-            Some(after[..end].replace("''", "'"))
-        })
-        .collect();
-    !patterns.is_empty() && patterns.iter().all(|p| request_url.contains(p.as_str()))
+    use crate::matcher::{Sigma,WebEvent};
+    if !matches!(rule.format,RuleFormat::Sigma) || reqwest::Url::parse(request_url).is_err() { return false; }
+    let Some((_, authority)) = request_url.split_once("://") else {return false;};
+    let suffix = authority.find(['/', '?', '#']).map_or("", |i| &authority[i..]);
+    let target = suffix.split('#').next().unwrap_or_default();
+    let target = if target.starts_with('/') { target.to_owned() } else { format!("/{target}") };
+    let event = WebEvent { method:String::new(),request_target:target,status:0,nosniff:false };
+    // Legacy URL-only API has no response or method. Never synthesize a match on missing fields.
+    Sigma::parse(&rule.content).is_ok_and(|rule| rule.url_only() && rule.evaluate(&event).matched)
 }

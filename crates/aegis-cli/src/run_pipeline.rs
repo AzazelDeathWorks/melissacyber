@@ -5,7 +5,7 @@ use aegis_core::{run_engagement, Budget, EngagementCtx, Mode, ProviderFor};
 use aegis_evidence::{render_markdown, ArtifactStore};
 use aegis_gateway::{build_provider, LlmProvider, Message, MockProvider, ModelRouter, ToolCall};
 use aegis_kg::KnowledgeGraph;
-use aegis_sandbox::{Allowlist, BackendKind, DockerBackend, HostBackend, OobStore, RateLimiter, SandboxBackend, SandboxSpec};
+use aegis_sandbox::{Allowlist, BackendKind, DockerBackend, OobStore, RateLimiter, SandboxBackend, SandboxSpec};
 use aegis_scope::{Scope, TargetKind};
 use aegis_tools::*;
 use aegis_knowledge::PatternLibrary;
@@ -159,36 +159,14 @@ fn env_provider_for() -> anyhow::Result<ProviderFor> {
 
 pub async fn run(args: RunArgs) -> anyhow::Result<()> {
     let scope: Scope = serde_yaml::from_str(&std::fs::read_to_string(&args.scope)?)?;
-    if scope.roe.authorization_statement.is_none() {
-        anyhow::bail!("scope has no authorization statement — run `aegis init`");
+    if args.patch_cmd.is_some() {
+        anyhow::bail!("in-place patch commands are disabled; verify a source candidate in a disposable worktree");
     }
+    scope.roe.require_authorization(crate::header_case::timestamp()? / 1000)?;
     if scope.roe.hitl_required && !args.hitl {
         anyhow::bail!(
             "scope.roe.hitl_required=true — re-run with --hitl and an operator confirming gates"
         );
-    }
-    if let Some((start, end)) = &scope.roe.window_utc {
-        // HH:MM UTC without a chrono dep.
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let now = format!("{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60);
-        let in_window = if start <= end {
-            now.as_str() >= start.as_str() && now.as_str() <= end.as_str()
-        } else {
-            // overnight window e.g. 22:00-06:00
-            now.as_str() >= start.as_str() || now.as_str() <= end.as_str()
-        };
-        if !in_window {
-            anyhow::bail!(
-                "outside authorized window (roe.window_utc {start}–{end} UTC, now {now} UTC)"
-            );
-        }
-    }
-    if !scope.roe.allow_dos {
-        // DoS-class sweeps stay off; validators only send a handful of
-        // requests each, so the cap below is the operative control.
     }
     // RoE rate limit — shared by probes AND the http_client tool so the
     // cap can't be sidestepped by picking a different code path.
@@ -243,34 +221,10 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         mounts: vec![],
         egress_allow: allow_entries.clone(),
     };
-    let (backend, handle): (Arc<dyn SandboxBackend>, _) = match args.backend {
-        BackendArg::Host => {
-            let b = Arc::new(HostBackend);
-            let h = b.provision(&spec).await?;
-            (b, h)
-        }
-        _ => {
-            let b = Arc::new(DockerBackend::new());
-            match b.provision(&spec).await {
-                Ok(h) => (b, h),
-                Err(e) => {
-                    // Host exec bypasses the network-level scope proxy —
-                    // only permit it for local lab targets.
-                    let all_local = scope.targets.iter().all(|t| is_local_lab_url(&t.value));
-                    if !all_local {
-                        anyhow::bail!(
-                            "docker sandbox failed ({e}) and targets are not local — refusing un-sandboxed host exec (scope guarantee)"
-                        );
-                    }
-                    eprintln!("docker sandbox failed ({e}); falling back to un-sandboxed host exec — lab targets only");
-                    let b: Arc<dyn SandboxBackend> = Arc::new(HostBackend);
-                    let h = b.provision(&spec).await?;
-                    (b, h)
-                }
-            }
-        }
-    };
-
+    anyhow::ensure!(!matches!(args.backend, BackendArg::Host), "unrestricted host backend refused for agent engagements");
+    let backend:Arc<dyn SandboxBackend> = Arc::new(DockerBackend::new());
+    let handle=backend.provision(&spec).await?;
+    let work = async {
     // --- OOB interaction server (our own interactsh) ---
     let oob_store = OobStore::default();
     let oob_bind: SocketAddr = std::env::var("AEGIS_OOB_BIND")
@@ -521,7 +475,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         registry: registry.clone(),
         findings_rx,
         spawn_rx,
-        validators: validators_shared.clone(),
+        validators: validators_shared,
         kg: kg.clone(),
         spend: spend.clone(),
         budget: Budget {
@@ -583,8 +537,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         {
             Ok(r) => r?,
             Err(_) => {
-                eprintln!("engagement hit --timeout-secs {} — sandbox cleaned up, partial artifacts kept", args.timeout_secs);
-                backend.destroy(handle).await.ok();
+                eprintln!("engagement hit --timeout-secs {} — partial artifacts kept", args.timeout_secs);
                 anyhow::bail!("timeout");
             }
         }
@@ -661,48 +614,29 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         .verified
         .iter()
         .filter(|(_, v)| matches!(v, aegis_validate::Verdict::Verified { .. }))
-        .map(|(f, v)| {
-            (
-                f.title.clone(),
-                format!("{:?}", f.severity).to_lowercase(),
-                format!("{:?}", f.class).to_lowercase(),
-                serde_json::to_string_pretty(&f.evidence).unwrap_or_default(),
-                match v {
-                    aegis_validate::Verdict::Verified { reproduction } => reproduction.clone(),
-                    _ => String::new(),
-                },
-            )
-        })
-        .collect();
-    let mut report = render_markdown(engagement_id, &entries);
-    if !result.rejected_list.is_empty() {
-        report.push_str("
-
-## Attempted but unproven\n\n");
-        for (title, reason) in &result.rejected_list {
-            report.push_str(&format!("- **{title}** — {reason}\n"));
-        }
-    }
+        .map(|(f, _)| {
+            let summary=serde_json::json!({"finding_id":f.id,"source":"validator_verdict","class":f.class});
+            (format!("{:?} ({})",f.class,f.id),format!("{:?}",f.severity).to_lowercase(),
+             format!("{:?}",f.class).to_lowercase(),"Validator returned Verified".into(),summary.to_string())
+        }).collect();
+    let mut report = render_markdown(engagement_id,&entries);
+    report.push_str(&format!("\nUnproven candidates: {}\n",result.rejected_list.len()));
     let report_path = artifacts_dir.join("report.md");
     std::fs::write(&report_path, &report)?;
-    write_reflections(&artifacts_dir, &engagement_id.to_string(), &result.verified, &result.rejected_list);
+    write_reflections(&artifacts_dir, &engagement_id.to_string(), &result.verified, &result.rejected_list)?;
     render_pdf(&report_path);
     // SARIF for GitHub code-scanning / other SAST dashboards.
     let rules: Vec<serde_json::Value> = result
         .verified
         .iter()
         .filter(|(_, v)| matches!(v, aegis_validate::Verdict::Verified { .. }))
-        .map(|(f, _)| json!({"id": format!("{:?}", f.class), "name": f.title}))
+        .map(|(f, _)| json!({"id": format!("{:?}", f.class), "name":format!("{:?}", f.class)}))
         .collect();
     let sarif_results: Vec<serde_json::Value> = result
         .verified
         .iter()
         .filter(|(_, v)| matches!(v, aegis_validate::Verdict::Verified { .. }))
-        .map(|(f, v)| {
-            let repro = match v {
-                aegis_validate::Verdict::Verified { reproduction } => reproduction.clone(),
-                _ => String::new(),
-            };
+        .map(|(f, _)| {
             json!({
                 "ruleId": format!("{:?}", f.class),
                 "level": match f.severity {
@@ -711,8 +645,8 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
                     aegis_validate::Severity::Medium => "warning",
                     _ => "note",
                 },
-                "message": {"text": format!("{} — {}", f.title, repro)},
-                "locations": [{"physicalLocation": {"artifactLocation": {"uri": f.evidence["url"].as_str().unwrap_or("target")}}}],
+                "message": {"text": format!("Validator confirmed {:?}, finding {}",f.class,f.id)},
+                "properties":{"findingId":f.id,"cwe":cwe_for(&f.class)},
             })
         })
         .collect();
@@ -759,7 +693,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
 
     // Blue/purple loop: detections + replay + patch advisories.
     if matches!(mode, Mode::Blue | Mode::Purple) {
-        let mut rep = aegis_blue::run_blue(&result.verified, &artifacts_dir)?;
+        let rep = aegis_blue::run_blue(&result.verified, &artifacts_dir)?;
         println!(
             "blue loop: {} detection rule(s), {} replays ({} alerts fired), {} patch advisories -> {}",
             rep.detections.len(),
@@ -768,49 +702,16 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
             rep.patch_advisories.len(),
             artifacts_dir.join("blue_report.json").display()
         );
-        // T11 patch verification: operator patch applied, then the same
-        // deterministic validators re-run — exploit blocked = fix verified.
-        if let Some(pcmd) = &args.patch_cmd {
-            println!("applying patch command, then re-testing every verified finding");
-            let applied = tokio::process::Command::new("sh")
-                .arg("-c")
-                .arg(pcmd)
-                .output()
-                .await;
-            match applied {
-                Ok(o) if o.status.success() => {
-                    let vers = aegis_blue::verify_patches(&result.verified, &validators_shared).await;
-                    for v in &vers {
-                        if let Some(r) = rep.replays.iter_mut().find(|r| r.finding_id == v.finding_id) {
-                            r.exploit_blocked = v.exploit_blocked();
-                        }
-                    }
-                    use aegis_blue::PatchStatus;
-                    let count = |status| vers.iter().filter(|v| v.status == status).count();
-                    std::fs::write(
-                        artifacts_dir.join("patch_verification.json"),
-                        serde_json::to_string_pretty(&vers)?,
-                    )?;
-                    std::fs::write(
-                        artifacts_dir.join("blue_report.json"),
-                        serde_json::to_string_pretty(&rep)?,
-                    )?;
-                    println!(
-                        "patch verify: {} blocked, {} still exploitable, {} inconclusive, {} could not retest",
-                        count(PatchStatus::Blocked),
-                        count(PatchStatus::StillExploitable),
-                        count(PatchStatus::Inconclusive),
-                        count(PatchStatus::CouldNotRetest),
-                    );
-                }
-                Ok(o) => println!("patch command exited {:?} — retest skipped", o.status.code()),
-                Err(e) => println!("patch command failed to run: {e}"),
-            }
-        }
+
     }
 
-    backend.destroy(handle).await.ok();
-    Ok(())
+    Ok::<(),anyhow::Error>(())
+    }.await;
+    let cleanup=backend.destroy(handle).await;
+    match (work,cleanup) {
+        (Err(work),Err(cleanup))=> Err(work.context(format!("sandbox cleanup also failed: {cleanup}"))),
+        (work,cleanup)=> work.and(cleanup)
+    }
 }
 
 /// `aegis serve --mcp` — JSON-RPC tool server + worker job queue.
@@ -818,11 +719,14 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
 pub async fn serve(port: u16, _mcp: bool, bind: &str, token: Option<String>) -> anyhow::Result<()> {
     let bind_ip: std::net::IpAddr = bind.parse()?;
     let local = bind_ip.is_loopback();
-    if !local && token.is_none() {
+    if !local && !token.as_ref().is_some_and(|t| !t.trim().is_empty()) {
         anyhow::bail!(
             "binding {bind} without --token would expose unauthenticated pentest tools — refused"
         );
     }
+    let scope:Scope=serde_yaml::from_slice(&std::fs::read("scope.yaml")?)?;
+    scope.roe.require_authorization(crate::header_case::timestamp()?/1000)?;
+    anyhow::ensure!(!scope.egress_allow.is_empty(), "empty server scope");
     let oob_store = OobStore::default();
     let oob_addr = run_oob_server(
         SocketAddr::new("127.0.0.1".parse().unwrap(), 0),
@@ -830,7 +734,7 @@ pub async fn serve(port: u16, _mcp: bool, bind: &str, token: Option<String>) -> 
     )
     .await?;
     let oob_base = format!("http://{oob_addr}");
-    let allow = Allowlist::new(&scope_allow_or_default());
+    let allow = Allowlist::new(&scope.egress_allow);
     let mut validators = ValidatorRegistry::default();
     let probe = ProbeClient::new(None)?.with_allow(allow.clone());
     validators.register(Arc::new(SqliValidator { probe: probe.clone() }));
@@ -870,22 +774,21 @@ pub async fn serve(port: u16, _mcp: bool, bind: &str, token: Option<String>) -> 
     aegis_mcp::serve(state, SocketAddr::new(bind_ip, port)).await
 }
 
-fn scope_allow_or_default() -> Vec<String> {
-    std::fs::read_to_string("scope.yaml")
-        .ok()
-        .and_then(|t| serde_yaml::from_str::<Scope>(&t).ok())
-        .map(|s| s.egress_allow)
-        .unwrap_or_else(|| vec!["127.0.0.1".into(), "localhost".into()])
+pub async fn worker(controller: Option<String>) -> anyhow::Result<()> {
+    worker_with_permit(controller,None).await
 }
 
-/// Poll the controller and refuse work until worker policy enforcement is wired.
-pub async fn worker(controller: Option<String>) -> anyhow::Result<()> {
+pub async fn worker_with_permit(controller:Option<String>,permit:Option<crate::evidence_worker::Permit>) -> anyhow::Result<()> {
     let ctl = controller.unwrap_or_else(|| "http://127.0.0.1:7420".into());
     let token = match std::env::var("AEGIS_CONTROLLER_TOKEN") {
         Ok(token) => Some(token),
         Err(std::env::VarError::NotPresent) => None,
         Err(_) => anyhow::bail!("AEGIS_CONTROLLER_TOKEN must be valid Unicode"),
     };
+    if permit.is_some() {
+        let url=url::Url::parse(&ctl)?;
+        anyhow::ensure!(token.as_ref().is_some_and(|t| !t.trim().is_empty()) && is_local_lab_url(&ctl) && matches!(url.host(),Some(url::Host::Ipv4(_) | url::Host::Ipv6(_))) && url.scheme()=="http","offline evidence worker requires an authenticated loopback controller");
+    }
     let client = WorkerController::new(&ctl, token.as_deref())?;
     println!("worker -> {ctl} (Ctrl+C to stop)");
     loop {
@@ -894,10 +797,18 @@ pub async fn worker(controller: Option<String>) -> anyhow::Result<()> {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             }
             Ok(Some(job)) => {
-                let outcome = match run_worker_job(&job) {
+                let checked=match &permit {Some(p)=>p.verify(&job).await,None=>run_worker_job(&job)};
+                let mut outcome = match checked {
                     Ok(v) => v,
                     Err(e) => json!({"status": "error", "error": e.to_string()}),
                 };
+                if permit.is_some() {
+                    if let (Some(id),Some(lease))=(job["job_id"].as_str().and_then(|s| uuid::Uuid::parse_str(s).ok()),job["lease_id"].as_str().and_then(|s| uuid::Uuid::parse_str(s).ok())) {
+                        outcome["job_id"]=json!(id);
+                        outcome["result_id"]=json!(id);
+                        outcome["lease_id"]=json!(lease);
+                    }
+                }
                 client.deliver_result(outcome, std::time::Duration::from_secs(5)).await;
             }
             Err(e) => {
@@ -964,7 +875,7 @@ impl WorkerController {
         match response.status() {
             reqwest::StatusCode::NO_CONTENT => Ok(None),
             reqwest::StatusCode::OK => {
-                let job: serde_json::Value = response.json().await?;
+                let job = Self::bounded_json(response).await?;
                 if !job.is_object() {
                     anyhow::bail!("controller job response must be a JSON object");
                 }
@@ -974,16 +885,25 @@ impl WorkerController {
         }
     }
 
-    async fn post_result(&self, outcome: &serde_json::Value) -> anyhow::Result<()> {
-        let status = self.client.post(&self.results_url).json(outcome).send().await?.status();
-        if !status.is_success() {
-            anyhow::bail!("POST /results returned HTTP {status}");
+    async fn bounded_json(mut response:reqwest::Response) -> anyhow::Result<serde_json::Value> {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            anyhow::ensure!(bytes.len()+chunk.len()<=256*1024, "oversized controller response");
+            bytes.extend_from_slice(&chunk);
         }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    async fn post_result(&self, outcome: &serde_json::Value) -> anyhow::Result<()> {
+        let response = self.client.post(&self.results_url).json(outcome).send().await?;
+        anyhow::ensure!(response.status()==reqwest::StatusCode::OK, "POST /results returned HTTP {}", response.status());
+        let ack=Self::bounded_json(response).await?;
+        anyhow::ensure!(ack["stored"].as_bool()==Some(true) || (ack["discarded"]==true && !outcome["lease_id"].is_null() && ack["lease_id"]==outcome["lease_id"] && ack["job_id"]==outcome["job_id"]), "controller did not acknowledge storage");
         Ok(())
     }
 
     async fn deliver_result(&self, mut outcome: serde_json::Value, retry_delay: std::time::Duration) {
-        outcome["result_id"] = json!(uuid::Uuid::new_v4());
+        if outcome["result_id"].is_null() { outcome["result_id"] = json!(uuid::Uuid::new_v4()); }
         while let Err(e) = self.post_result(&outcome).await {
             eprintln!("controller result submission failed ({e}) — holding result and pausing job polling");
             tokio::time::sleep(retry_delay).await;
@@ -1029,6 +949,7 @@ mod worker_tests {
             ("200 OK", candidate),
             ("", ""),
             ("503 Service Unavailable", ""),
+            ("200 OK", r#"{"stored":false}"#),
             ("200 OK", r#"{"stored":true}"#),
         ];
         let server = tokio::spawn(async move {
@@ -1038,7 +959,7 @@ mod worker_tests {
                 let mut stream = BufReader::new(stream);
                 let mut line = String::new();
                 stream.read_line(&mut line).await.unwrap();
-                let post = i >= responses.len() - 3;
+                let post = i >= responses.len() - 4;
                 assert_eq!(line.trim_end(), if post { "POST /results HTTP/1.1" } else { "GET /jobs HTTP/1.1" });
                 let mut auth = false;
                 let mut len = 0;
@@ -1424,39 +1345,17 @@ fn write_reflections(
     engagement_id: &str,
     verified: &[(aegis_validate::Finding, aegis_validate::Verdict)],
     rejected: &[(String, String)],
-) {
+) -> anyhow::Result<()> {
     use std::io::Write;
-    let mut f = match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("reflections.jsonl"))
-    {
-        Ok(f) => f,
-        Err(_) => return,
-    };
-    for (fnd, _) in verified {
-        let rec = serde_json::json!({
-            "engagement": engagement_id,
-            "outcome": "verified",
-            "class": format!("{:?}", fnd.class),
-            "severity": format!("{:?}", fnd.severity),
-            "url": fnd.evidence["url"],
-            "param": fnd.evidence["param"],
-            "payload": fnd.evidence["payload"],
-            "abstracted_lesson": format!("{:?} at this param shape was reproducible — prioritize similar surfaces", fnd.class),
-        });
-        let _ = writeln!(f, "{}", rec);
+    let mut file=std::fs::OpenOptions::new().create(true).append(true).open(dir.join("reflections.jsonl"))?;
+    for (f,v) in verified {
+        if matches!(v,aegis_validate::Verdict::Verified {..}) {
+            writeln!(file,"{}",json!({"engagement":engagement_id,"finding_id":f.id,
+                "source":"validator_verdict","outcome":"verified","class":f.class,"severity":f.severity}))?;
+        }
     }
-    for (title, reason) in rejected {
-        let rec = serde_json::json!({
-            "engagement": engagement_id,
-            "outcome": "rejected",
-            "title": title,
-            "failure_reason": reason,
-            "abstracted_lesson": format!("claim failed validation: {reason}"),
-        });
-        let _ = writeln!(f, "{}", rec);
-    }
+    writeln!(file,"{}",json!({"engagement":engagement_id,"outcome":"rejected","count":rejected.len()}))?;
+    Ok(())
 }
 
 /// Best-effort PDF render of the markdown report via headless chrome.

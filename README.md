@@ -8,7 +8,7 @@ Built by the **hydralabs deathworks team**.
 
 ## What it is
 
-melissacyber (`aegis` CLI) is an agentic security harness: a persistent **coordinator** plans over a probabilistic attack graph and spawns short-lived **solver** agents that attack real targets with real tools — then every claimed finding must pass a **deterministic, non-AI validator** before it reaches your report. Blue-team mode turns verified findings into patches, retests them, and generates + replays detection rules.
+melissacyber (`aegis` CLI) is an agentic security harness: a persistent **coordinator** plans over a probabilistic attack graph and spawns short-lived **solver** agents that attack real targets with real tools — then every claimed finding must pass a **deterministic, non-AI validator** before it reaches your report. Blue-team mode generates detection artifacts and remediation guidance. The bounded Wave C evaluation verifies a source patch for the catalog fixture and replays its recorded HTTP events.
 
 Bring your own models: OpenAI, Anthropic, Gemini, OpenRouter, or any OpenAI-compatible endpoint (Ollama, vLLM, LM Studio) — air-gapped included.
 
@@ -23,10 +23,10 @@ aegis serve --mcp                # expose the harness to other agents
 
 ## Why it exists
 
-- **Zero false positives**: findings are verified by non-AI validators (canary tokens, OOB interaction, replay) — the XBOW standard, open-sourced.
+- Class-specific validators produce verdicts. Error rates depend on the validator and fixture.
 - **Learns across engagements (RLVR)**: the deterministic validator doubles as a verifiable reward. Solver strategy selection is a contextual bandit — per finding-class shaped rewards (severity-weighted), persisted across runs, with trajectories logged for offline training. `aegis policy` shows what the harness has learned.
 - **Scope is a network rule, not a prompt**: a default-deny egress proxy enforces your scope at the packet layer.
-- **Closed red↔blue loop**: attack → patch → retest → detection rule → replay. Nobody else ships this.
+- The response-header evaluation runs a real fixture, verifies a one-line candidate in a temporary worktree and records both HTTP observations.
 - **Probabilistic attack graph**: the coordinator picks moves by expected utility over a DAG of attack steps, with auditable symbolic paths.
 - **Rust core**: single binary, low memory, massively parallel agents. Python lives only in benchmark/ML sidecars.
 
@@ -48,7 +48,7 @@ Full design notes: `docs/` — agent roster (~40 types), tool layers, sandbox pr
 
 ## Status
 
-Early scaffold (Faz 0/1). See the roadmap in the project board / `docs/`.
+See the capability audit, supported rule subset and reproducible offline demonstration in [Wave C](docs/wave-c.md).
 
 ## License
 

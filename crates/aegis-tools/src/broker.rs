@@ -39,7 +39,7 @@ impl ActionClass {
 /// Risk class of each tool — name-based, deterministic.
 pub fn classify(tool_name: &str) -> ActionClass {
     match tool_name {
-        "kg_read" | "kg_write" | "file_read" | "dns_lookup" | "report"
+        "scope_check" | "budget" | "kg_read" | "kg_write" | "file_read" | "dns_lookup" | "report"
         | "web_inspect" | "browser" => ActionClass::Passive,
         "http_client" | "oob_canary" | "portscan" | "auth_login" | "file_write" => {
             ActionClass::Active
@@ -48,7 +48,7 @@ pub fn classify(tool_name: &str) -> ActionClass {
             ActionClass::ExploitPoc
         }
         "spawn_agent" | "gdb_debug" => ActionClass::PostExploit,
-        _ => ActionClass::Active,
+        _ => ActionClass::Admin,
     }
 }
 
@@ -110,7 +110,6 @@ pub struct PolicyBroker {
     pub hitl_dir: Option<PathBuf>,
     /// How long a gated action waits for a human decision (ms).
     pub hitl_timeout_ms: u64,
-    pending_seq: std::sync::atomic::AtomicU64,
 }
 
 impl PolicyBroker {
@@ -135,7 +134,6 @@ impl PolicyBroker {
             approvals_note: "action blocked by policy gate".into(),
             hitl_dir: None,
             hitl_timeout_ms: 180_000,
-            pending_seq: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -143,22 +141,11 @@ impl PolicyBroker {
     /// switch trips, or the wait times out. Returns true when approved.
     async fn await_human(&self, role: &str, tool: &str, args: &Value, class: ActionClass) -> bool {
         let Some(dir) = &self.hitl_dir else { return false };
-        let _ = std::fs::create_dir_all(dir);
-        let id = format!(
-            "{}-{}",
-            HealthMonitor::now_ms(),
-            self.pending_seq.fetch_add(1, Ordering::SeqCst)
-        );
-        let req_path = dir.join(format!("pending-{id}.json"));
-        let _ = std::fs::write(
-            &req_path,
-            serde_json::to_string_pretty(&serde_json::json!({
-                "id": id, "role": role, "tool": tool,
-                "class": class.name(), "args": args,
-                "decide": format!("aegis gate --dir {} --id {id} [--deny]", dir.display()),
-            }))
-            .unwrap_or_default(),
-        );
+        if std::fs::create_dir_all(dir).is_err() { return false; }
+        let id = uuid::Uuid::new_v4().to_string();
+        let req_path=dir.join(format!("pending-{id}.json"));
+        let request=serde_json::json!({"id":id,"role":role,"tool":tool,"class":class.name(),"args":args});
+        if std::fs::write(&req_path,request.to_string()).is_err() {return false;}
         eprintln!("[hitl] PENDING {class:?} {tool} — decide: aegis gate --dir {} --id {id}", dir.display());
         let start = std::time::Instant::now();
         loop {
@@ -250,7 +237,7 @@ impl PolicyBroker {
             ));
         }
         // Approval gate: above auto class needs the destructive opt-in.
-        if class > self.max_auto_class && !(self.allow_destructive && class <= ActionClass::PostExploit) {
+        if class > self.max_auto_class && (self.hitl_dir.is_some() || !(self.allow_destructive && class <= ActionClass::PostExploit)) {
             // HITL path: a human can approve elevated actions at runtime.
             if self.hitl_dir.is_some() {
                 if !self.await_human(role, &tool.spec().name, &args, class).await {

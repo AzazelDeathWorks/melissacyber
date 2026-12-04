@@ -121,15 +121,12 @@ impl SandboxBackend for DockerBackend {
     }
 
     async fn destroy(&self, h: SandboxHandle) -> anyhow::Result<()> {
-        let _ = Self::sh("docker", &["rm", "-f", &h.id]).await;
-        // internal network name derives from the same id suffix
-        if let Some(suffix) = h.id.strip_prefix("aegis-box-") {
-            let _ = Self::sh(
-                "docker",
-                &["network", "rm", &format!("aegis-int-{suffix}")],
-            )
-            .await;
-        }
+        let container=Self::sh("docker", &["rm","-f",&h.id]).await;
+        let suffix=h.id.strip_prefix("aegis-box-").ok_or_else(||anyhow::anyhow!("unexpected sandbox handle"))?;
+        let network=Self::sh("docker",&["network","rm",&format!("aegis-int-{suffix}")]).await;
+        if let (Err(c),Err(n))=(&container,&network) { anyhow::bail!("container cleanup: {c}; network cleanup: {n}"); }
+        container?;
+        network?;
         Ok(())
     }
 }

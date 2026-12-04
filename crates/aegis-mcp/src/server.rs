@@ -212,16 +212,44 @@ pub async fn serve(state: Arc<McpState>, bind: SocketAddr) -> anyhow::Result<()>
 }
 
 async fn serve_connection(sock: impl AsyncRead + AsyncWrite + Unpin, st: &McpState) {
+    connection(sock, st.token.as_deref(), |path,body| async move {dispatch(st,&path,&body).await}).await
+}
+
+pub async fn serve_evidence(queue:Arc<crate::evidence_queue::EvidenceQueue>,bind:SocketAddr,token:String)->anyhow::Result<()> {
+    anyhow::ensure!(bind.ip().is_loopback() && !token.trim().is_empty(),"evidence controller requires loopback and a token");
+    let listener=TcpListener::bind(bind).await?;
+    println!("evidence-controller {}", listener.local_addr()?);
+    let token=Arc::new(token);
+    let slots=Arc::new(tokio::sync::Semaphore::new(32));
+    loop {
+        let slot=slots.clone().acquire_owned().await?;
+        let (sock,_)=listener.accept().await?;
+        let (q,token)=(queue.clone(),token.clone());
+        tokio::spawn(async move {
+            let _slot=slot;
+            connection(sock,Some(token.as_str()),|path,body| async move {
+                let result=tokio::task::spawn_blocking(move || q.dispatch(&path,&body,crate::evidence_queue::now_ms()?)).await;
+                match result {
+                    Ok(Ok((status,value)))=>(status,if value.is_null(){String::new()}else{value.to_string()}),
+                    _=>("503 Service Unavailable",String::new()),
+                }
+            }).await;
+        });
+    }
+}
+
+async fn connection<F,Fut>(sock:impl AsyncRead + AsyncWrite + Unpin,token:Option<&str>,dispatch:F)
+where F:FnOnce(String,Vec<u8>)->Fut, Fut:std::future::Future<Output=(&'static str,String)> {
     let mut sock = BufReader::new(sock);
     let deadline = Instant::now() + READ_TIMEOUT;
     let request = timeout_at(deadline, async {
-        let (path, len) = read_head(&mut sock, st.token.as_deref()).await?;
+        let (path, len) = read_head(&mut sock, token).await?;
         let mut body = vec![0; len];
         sock.read_exact(&mut body).await.map_err(|_| BAD_REQUEST)?;
         Ok((path, body))
     }).await;
     let (status, out) = match request {
-        Ok(Ok((path, body))) => dispatch(st, &path, &body).await,
+        Ok(Ok((path, body))) => dispatch(path,body).await,
         Ok(Err(status)) => (status, String::new()),
         Err(_) => ("408 Request Timeout", String::new()),
     };
@@ -242,10 +270,13 @@ async fn dispatch(st: &McpState, path: &str, body: &[u8]) -> (&'static str, Stri
             }
         }
         // ---- worker job queue ----
-        p if p.starts_with("POST /jobs") => {
+        "POST /jobs" => {
             let Ok(v) = serde_json::from_slice::<Value>(body) else {
                 return (BAD_REQUEST, r#"{"error":"bad job json"}"#.into());
             };
+            if !v.is_object() {
+                return (BAD_REQUEST, r#"{"error":"job must be an object"}"#.into());
+            }
             let mut jobs = st.jobs.lock().unwrap();
             if jobs.len() >= MAX_STORED_ITEMS {
                 return ("503 Service Unavailable", r#"{"error":"job queue full"}"#.into());
@@ -253,7 +284,7 @@ async fn dispatch(st: &McpState, path: &str, body: &[u8]) -> (&'static str, Stri
             jobs.push_back(v);
             ("200 OK", r#"{"queued":true}"#.into())
         }
-        p if p.starts_with("GET /jobs") => match st.jobs.lock().unwrap().pop_front() {
+        "GET /jobs" => match st.jobs.lock().unwrap().pop_front() {
             Some(j) => ("200 OK", j.to_string()),
             None => ("204 No Content", String::new()),
         },
@@ -288,7 +319,7 @@ async fn dispatch(st: &McpState, path: &str, body: &[u8]) -> (&'static str, Stri
             let acknowledged = st.results.lock().unwrap().acknowledge(&ids);
             ("200 OK", json!({"acknowledged": acknowledged}).to_string())
         }
-        p if p == "GET /results" || p.ends_with("/results/list") => {
+        "GET /results" | "GET /results/list" => {
             let results = st.results.lock().unwrap();
             let batch: Vec<_> = results.pending.iter().map(|(_, result)| result).collect();
             ("200 OK", serde_json::to_string(&batch).unwrap())

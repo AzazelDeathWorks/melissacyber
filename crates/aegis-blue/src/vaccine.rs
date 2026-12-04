@@ -4,17 +4,26 @@
 //! Patch generation stays advisory in Faz 2 (LLM-optional); the
 //! detection+replay half is fully deterministic.
 
-use crate::detection::{sigma_for, sigma_matches, DetectionRule};
-use crate::patch::PatchProposal;
+use crate::detection::{sigma_for, DetectionRule};
+use crate::patch::PatchAdvisory;
 use crate::replay::ReplayResult;
 use aegis_validate::{Finding, FindingClass, Verdict};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, serde::Serialize)]
 pub struct BlueReport {
+    #[serde(serialize_with="rule_index")]
     pub detections: Vec<DetectionRule>,
     pub replays: Vec<ReplayResult>,
-    pub patch_advisories: Vec<PatchProposal>,
+    pub patch_advisories: Vec<PatchAdvisory>,
+}
+
+// Raw rule files can contain request literals. Public reports only index them.
+fn rule_index<S:serde::Serializer>(rules:&[DetectionRule],serializer:S)->Result<S::Ok,S::Error>{
+    use serde::ser::SerializeSeq;
+    let mut list=serializer.serialize_seq(Some(rules.len()))?;
+    for rule in rules { list.serialize_element(&serde_json::json!({"id":rule.id,"finding_id":rule.finding_id,"format":rule.format,"attck":rule.attck}))?; }
+    list.end()
 }
 
 fn remediation(f: &Finding) -> String {
@@ -57,35 +66,20 @@ pub fn run_blue(
         // 1. Detection rules (deterministic): Sigma for the SIEM,
         // Suricata for the wire.
         let rule = sigma_for(f);
+        crate::matcher::Sigma::parse(&rule.content)?;
         let rule_path: PathBuf = det_dir.join(format!("{}.yml", rule.id));
         std::fs::write(&rule_path, &rule.content)?;
         let suricata = crate::detection::suricata_for(f);
+        crate::matcher::Suricata::parse(&suricata.content)?;
         std::fs::write(det_dir.join(format!("{}.rule", suricata.id)), &suricata.content)?;
 
-        // 2. Replay: reconstruct the attack request as it actually went
-        // over the wire — path + param=payload — and confirm the rule
-        // fires on it. A rule that cannot catch its own attack is noise.
-        let url = f.evidence["url"]
-            .as_str()
-            .or_else(|| f.evidence["request"]["url"].as_str())
-            .unwrap_or("");
-        let param = f.evidence["param"].as_str().unwrap_or("");
-        let payload = f.evidence["payload"].as_str().unwrap_or("");
-        let attack_request = format!("{url}?{param}={payload}");
-        let alert_fired = sigma_matches(&rule, &attack_request);
-        report.replays.push(ReplayResult {
-            finding_id: f.id,
-            exploit_blocked: false, // target unpatched — honest answer
-            alert_fired,
-        });
+        // Findings are not traffic captures. Replay runs on separately recorded events.
         report.detections.push(rule);
         report.detections.push(suricata);
 
         // 3. Patch advisory (fix guidance; code diffs land with repo targets).
-        report.patch_advisories.push(PatchProposal {
-            id: uuid::Uuid::new_v4(),
+        report.patch_advisories.push(PatchAdvisory {
             finding_id: f.id,
-            diff: String::new(),
             rationale: remediation(f),
         });
     }

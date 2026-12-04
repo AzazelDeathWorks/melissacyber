@@ -3,6 +3,7 @@
 //! ("offensive vaccine").
 
 pub mod detection;
+pub mod matcher;
 pub mod vaccine;
 pub mod patch;
 pub mod patch_verify;

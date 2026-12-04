@@ -1344,7 +1344,7 @@ impl Tool for BrowserSteerTool {
             .await
             .map_err(ToolError::Sandbox)?;
         let run = self.run_steps(&mut cdp, url, wait, &args).await;
-        let _ = cdp.close().await;
+        cdp.close().await.map_err(ToolError::Sandbox)?;
         let (dom, final_url, results) = run?;
         let text: String = {
             let mut t = String::new();

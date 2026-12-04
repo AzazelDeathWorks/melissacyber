@@ -10,3 +10,10 @@ pub struct PatchProposal {
     pub diff: String,
     pub rationale: String,
 }
+
+/// Guidance when the finding cannot be mapped to a supported source repair.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PatchAdvisory {
+    pub finding_id: Uuid,
+    pub rationale: String,
+}

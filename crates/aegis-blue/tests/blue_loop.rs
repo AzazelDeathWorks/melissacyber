@@ -21,8 +21,8 @@ fn verified_sqli() -> (Finding, Verdict) {
 fn sigma_rule_generated_and_matches_attack_request() {
     let (f, _) = verified_sqli();
     let rule = sigma_for(&f);
-    assert!(rule.content.contains("cs-uri|contains: '/search'"));
-    assert!(rule.content.contains("cs-uri-query|contains: 'q'"));
+    assert!(rule.content.contains("cs-uri-stem: /search"));
+    assert!(rule.content.contains("cs-uri-query|contains|all:"));
     assert!(rule.attck.contains(&"attack.t1190".to_string()));
     assert!(sigma_matches(&rule, "http://t.com/search?q=1'"));
     assert!(!sigma_matches(&rule, "http://t.com/other?x=1"));
@@ -34,9 +34,7 @@ fn blue_loop_writes_detections_and_report() {
     let entries = vec![verified_sqli()];
     let rep = run_blue(&entries, &dir).unwrap();
     assert_eq!(rep.detections.len(), 2, "sigma + suricata per finding");
-    assert_eq!(rep.replays.len(), 1);
-    assert!(rep.replays[0].alert_fired, "sigma must fire on the attack request");
-    assert!(!rep.replays[0].exploit_blocked, "unpatched target: exploit still works");
+    assert!(rep.replays.is_empty(), "no independently recorded event was supplied");
     assert_eq!(rep.patch_advisories.len(), 1);
     assert!(rep.patch_advisories[0].rationale.contains("prepared statements"));
     assert!(dir.join("blue_report.json").exists());
@@ -50,7 +48,7 @@ fn payload_aware_sigma_and_suricata() {
     let (mut f, _) = verified_sqli();
     f.evidence["payload"] = json!("1' OR '1'='1");
     let rule = sigma_for(&f);
-    assert!(rule.content.contains("1'' OR ''1''=''1"), "yaml quote escaping");
+    assert!(aegis_blue::matcher::Sigma::parse(&rule.content).is_ok());
     // Reconstructed attack carries the payload → fires; benign traffic to
     // the same endpoint without the payload does NOT.
     assert!(sigma_matches(&rule, "http://t.com/search?q=1' OR '1'='1"));

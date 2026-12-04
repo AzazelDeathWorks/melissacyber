@@ -34,6 +34,9 @@ enum Cmd {
         scope: PathBuf,
         #[arg(long, value_enum, default_value_t = ModeArg::Red)]
         mode: ModeArg,
+        /// Fixed, read-only loopback fixture evaluation.
+        #[arg(long, value_parser=["response-headers"], conflicts_with_all=["deep","mock","resume","fuzz_cmd","patch_cmd","hitl","mode","backend","budget","max_agents","max_parallel","samples"])]
+        case: Option<String>,
         /// Aegis deep mode: LLM-guided fuzzing + code audit.
         #[arg(long)]
         deep: bool,
@@ -55,8 +58,7 @@ enum Cmd {
         /// Deep-mode fuzz command template; '@@' is replaced by each input.
         #[arg(long)]
         fuzz_cmd: Option<String>,
-        /// Operator patch command for blue/purple mode: applied before the
-        /// validator re-test that verifies the fix (T11).
+        /// Legacy in-place patch option. Refused before starting an engagement.
         #[arg(long)]
         patch_cmd: Option<String>,
         /// Use the scripted mock provider (tests / demos, no API key).
@@ -96,6 +98,9 @@ enum Cmd {
     Serve {
         #[arg(long)]
         mcp: bool,
+        /// Durable controller for offline evidence verification jobs.
+        #[arg(long,conflicts_with="mcp",requires="token")]
+        evidence_queue: Option<PathBuf>,
         #[arg(long, default_value_t = 7420)]
         port: u16,
         /// Bind address (default 127.0.0.1 — auth token required for 0.0.0.0).
@@ -105,11 +110,15 @@ enum Cmd {
         #[arg(long)]
         token: Option<String>,
     },
-    /// Poll as a distributed worker; jobs are refused until policy enforcement is wired.
+    /// Poll as a worker. Optionally authorize integrity checks for a single local bundle.
     Worker {
         /// Controller base URL. Set AEGIS_CONTROLLER_TOKEN for bearer authentication.
         #[arg(long)]
         controller: Option<String>,
+        #[arg(long,requires="scope")]
+        evidence_dir: Option<PathBuf>,
+        #[arg(long,requires="evidence_dir")]
+        scope: Option<PathBuf>,
     },
     /// Run a benchmark suite (AutoPenBench / CVE-Bench / Cybench adapters).
     Bench {
@@ -118,11 +127,17 @@ enum Cmd {
         #[arg(long)]
         limit: Option<usize>,
     },
-    /// Replay a recorded engagement trace for purple/blue validation.
+    /// Evaluate a local detection rule against a verified bundle or JSONL events.
     Replay {
+        #[arg(long, required_unless_present="events", conflicts_with="events")]
+        engagement: Option<PathBuf>,
+        #[arg(long, required_unless_present="engagement")]
+        events: Option<PathBuf>,
         #[arg(long)]
-        engagement: String,
+        rule: PathBuf,
     },
+    /// Verify the digests, case identity and outcome of a bounded evaluation bundle.
+    VerifyEvidence { dir: PathBuf },
     /// Render a report from an engagement's artifacts.
     Report {
         #[arg(long)]
@@ -175,8 +190,15 @@ enum PackCmd {
 }
 
 
+fn main() -> anyhow::Result<()> {
+    if std::env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("__verify_snapshot")) {
+        return aegis_cli::evidence_worker::verify_in_child();
+    }
+    run_cli()
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run_cli() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -189,11 +211,23 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Init { target, out } => init_wizard::run(target, out).await?,
         Cmd::Gate { dir, id, deny } => {
             let decision = if deny { "deny" } else { "approve" };
-            std::fs::create_dir_all(&dir)?;
-            std::fs::write(dir.join(format!("{id}.decision")), decision)?;
+            use std::io::Write;
+            let id=uuid::Uuid::parse_str(&id)?;
+            anyhow::ensure!(dir.join(format!("pending-{id}.json")).is_file(),"unknown approval request");
+            let mut f=std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(format!("{id}.decision")))?;
+            f.write_all(decision.as_bytes())?;
             println!("{decision}: {id}");
         }
+        Cmd::VerifyEvidence { dir } => {
+            let observation = aegis_evidence::bundle::verify(&dir)?;
+            println!("verified evidence for engagement {}", observation.engagement_id);
+        }
+        Cmd::Run { case: Some(_), scope, artifacts_dir, timeout_secs, .. } => {
+            let out=artifacts_dir.ok_or_else(|| anyhow::anyhow!("--case requires --artifacts-dir"))?;
+            aegis_cli::header_case::run(&scope, &out, timeout_secs).await?;
+        }
         Cmd::Run {
+            case: None,
             scope,
             mode,
             deep,
@@ -230,23 +264,40 @@ async fn main() -> anyhow::Result<()> {
             .await?
         }
         Cmd::Copilot { scope } => {
-            println!("copilot mode — interactive shell over {}", scope.display());
-            println!("(Faz 2 deliverable; run `aegis run` for the autonomous path)");
+            anyhow::bail!("interactive copilot is unavailable for {}",scope.display());
         }
-        Cmd::Serve { mcp, port, bind, token } => {
+        Cmd::Serve {evidence_queue:Some(path),port,bind,token,..} => {
+            let addr=std::net::SocketAddr::new(bind.parse()?,port);
+            anyhow::ensure!(addr.ip().is_loopback(),"evidence queue must bind to loopback");
+            let queue=aegis_mcp::evidence_queue::EvidenceQueue::open(&path)?;
+            aegis_mcp::server::serve_evidence(std::sync::Arc::new(queue),addr,token.expect("required by clap")).await?;
+        }
+        Cmd::Serve { evidence_queue:None, mcp, port, bind, token } => {
             run_pipeline::serve(port, mcp, &bind, token).await?
         }
-        Cmd::Worker { controller } => {
-            run_pipeline::worker(controller).await?
+        Cmd::Worker { controller, evidence_dir, scope } => {
+            let permit = evidence_dir.zip(scope).map(|(dir,scope)| aegis_cli::evidence_worker::Permit::load(&dir,&scope)).transpose()?;
+            run_pipeline::worker_with_permit(controller,permit).await?
         }
         Cmd::Bench { suite, limit } => {
-            println!("bench {suite} limit={limit:?} — adapters land with Faz 1 tests");
+            anyhow::bail!("unsupported benchmark suite {suite} (limit {limit:?}); the offline fixture harness is scripts/wave_c.py");
         }
-        Cmd::Replay { engagement } => {
-            println!("replay engagement {engagement} (Faz 2)");
+        Cmd::Replay { engagement, events, rule } => {
+            use aegis_blue::matcher::{CompiledRule, WebEvent, read_input};
+            let compiled = CompiledRule::from_file(&rule)?;
+            let events = if let Some(dir) = engagement {
+                vec![aegis_evidence::bundle::verify(&dir)?.event]
+            } else {
+                let data = read_input(&events.expect("clap requires an input"), 4*1024*1024)?;
+                std::str::from_utf8(&data)?.lines().map(serde_json::from_str::<WebEvent>).collect::<Result<Vec<_>,_>>()?
+            };
+            anyhow::ensure!(!events.is_empty(),"empty replay dataset");
+            for event in &events {
+                println!("{}",serde_json::to_string(&compiled.evaluate(event)?)?);
+            }
         }
         Cmd::Report { engagement, format } => {
-            println!("report {engagement} -> {format}");
+            anyhow::bail!("unsupported standalone {format} report for {engagement}");
         }
         Cmd::Pack { sub } => match sub {
             PackCmd::List => run_pipeline::pack_list(),
@@ -284,7 +335,7 @@ async fn main() -> anyhow::Result<()> {
             print!("{}", sop.policy_report());
         }
         Cmd::Watch { repo } => {
-            println!("watch {repo:?} — delta retest on change (Faz 3)");
+            anyhow::bail!("watch is unavailable for {repo:?}");
         }
     }
     Ok(())
