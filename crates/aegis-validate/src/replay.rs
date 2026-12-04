@@ -43,7 +43,10 @@ impl Validator for ClassBoundReplayValidator {
     async fn validate(&self, f: &Finding) -> Verdict {
         match crate::validator::confirm_generic_replay(&self.probe, f).await {
             Verdict::Verified { reproduction } => Verdict::Verified {
-                reproduction: format!("{reproduction} (generic replay — no dedicated {:?} validator)", self.cls),
+                reproduction: format!(
+                    "{reproduction} (generic replay — no dedicated {:?} validator)",
+                    self.cls
+                ),
             },
             verdict => verdict,
         }
@@ -73,11 +76,20 @@ mod tests {
                     assert_ne!(n, 0);
                     request.extend_from_slice(&buf[..n]);
                 }
-                let line = String::from_utf8(request).unwrap().lines().next().unwrap().to_string();
+                let line = String::from_utf8(request)
+                    .unwrap()
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .to_string();
                 let (status, mime, body) = if line.contains("item=aegisbenign00") {
                     ("200 OK", "application/json", r#"{"item":"valid"}"#)
                 } else {
-                    ("400 Bad Request", "text/html", "<html><body><p>Invalid input</p></body></html>")
+                    (
+                        "400 Bad Request",
+                        "text/html",
+                        "<html><body><p>Invalid input</p></body></html>",
+                    )
                 };
                 let response = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -97,9 +109,14 @@ mod tests {
             verified: false,
         };
         let validator = ReplayValidator {
-            probe: ProbeClient::new(None).unwrap().with_allow(Allowlist::new(&["127.0.0.1".into()])),
+            probe: ProbeClient::new(None)
+                .unwrap()
+                .with_allow(Allowlist::new(&["127.0.0.1".into()])),
         };
-        assert!(matches!(validator.validate(&f).await, Verdict::Rejected { .. }));
+        assert!(matches!(
+            validator.validate(&f).await,
+            Verdict::Rejected { .. }
+        ));
         let requests = server.await.unwrap();
         assert!(requests[0].contains("item=invalid"));
         assert!(requests[1].contains("item=aegisbenign00"));

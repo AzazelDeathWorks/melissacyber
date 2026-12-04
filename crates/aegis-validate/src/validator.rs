@@ -76,13 +76,15 @@ pub async fn send_value(
                 // form params on a GET still go in the query string
                 params.insert(param.clone(), val.to_string());
             } else {
-                body = Some(format!(
-                    "{}={}",
-                    urlencoding(&param),
-                    urlencoding(val)
-                ));
-                if !hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
-                    hdrs.push(("content-type".into(), "application/x-www-form-urlencoded".into()));
+                body = Some(format!("{}={}", urlencoding(&param), urlencoding(val)));
+                if !hdrs
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                {
+                    hdrs.push((
+                        "content-type".into(),
+                        "application/x-www-form-urlencoded".into(),
+                    ));
                 }
             }
         }
@@ -99,7 +101,10 @@ pub async fn send_value(
                 .unwrap_or_default();
             obj.insert(param.clone(), serde_json::Value::String(val.to_string()));
             body = Some(serde_json::Value::Object(obj).to_string());
-            if !hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
+            if !hdrs
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            {
                 hdrs.push(("content-type".into(), "application/json".into()));
             }
         }
@@ -124,7 +129,11 @@ pub async fn send_value(
                     }
                 }
                 u2.replace(&format!("{{{param}}}"), &percent_path(val))
-            } else if let Some(orig) = ev["value"].as_str().or_else(|| ev["original"].as_str()).filter(|s| !s.is_empty()) {
+            } else if let Some(orig) = ev["value"]
+                .as_str()
+                .or_else(|| ev["original"].as_str())
+                .filter(|s| !s.is_empty())
+            {
                 // solver told us the exact object id it saw — swap it
                 url.replacen(orig, &percent_path(val), 1)
             } else {
@@ -281,7 +290,12 @@ pub fn collect_headers(ev: &serde_json::Value) -> Vec<(String, String)> {
         }
     }
     // curated paths first
-    for src in [&ev["headers"], &ev["request"]["headers"], &ev["forged_headers"], &ev["auth_headers"]] {
+    for src in [
+        &ev["headers"],
+        &ev["request"]["headers"],
+        &ev["forged_headers"],
+        &ev["auth_headers"],
+    ] {
         if let Some(m) = src.as_object() {
             absorb(m, &mut out);
         }
@@ -334,8 +348,16 @@ pub fn extract_markers(ev: &serde_json::Value) -> Vec<String> {
     }
     // keyword-adjacent distinctive substrings
     const KW: &[&str] = &[
-        "flag", "secret", "token", "password", "passwd", "internal_secret",
-        "welcome admin", "admin ok", "api_key", "private key",
+        "flag",
+        "secret",
+        "token",
+        "password",
+        "passwd",
+        "internal_secret",
+        "welcome admin",
+        "admin ok",
+        "api_key",
+        "private key",
     ];
     for line in scan.lines() {
         let low = line.to_lowercase();
@@ -343,7 +365,11 @@ pub fn extract_markers(ev: &serde_json::Value) -> Vec<String> {
             // pick a distinctive chunk: quoted string or word after ':'/'='
             for cand in line
                 .split(|c: char| c == '"' || c == '\u{27}' || c == '=' || c == ':')
-                .map(|t| t.trim().trim_matches(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-' || c == '{' || c == '}')))
+                .map(|t| {
+                    t.trim().trim_matches(|c: char| {
+                        !(c.is_alphanumeric() || c == '_' || c == '-' || c == '{' || c == '}')
+                    })
+                })
                 .filter(|t| t.len() >= 6 && t.len() <= 60)
             {
                 if !cand.contains(' ') && !found.iter().any(|f| f == cand) {
@@ -437,7 +463,9 @@ pub(crate) async fn confirm_generic_replay(
 ) -> Verdict {
     let candidates = replay_markers(f);
     if candidates.is_empty() {
-        return Verdict::NeedsRetry { reason: "evidence missing expect/marker".into() };
+        return Verdict::NeedsRetry {
+            reason: "evidence missing expect/marker".into(),
+        };
     }
     let method = f.evidence["request"]["method"].as_str().unwrap_or("GET");
     if !method.eq_ignore_ascii_case("GET") {
@@ -453,21 +481,38 @@ pub(crate) async fn confirm_generic_replay(
         .as_str()
         .or_else(|| f.evidence["request"]["in"].as_str())
         .unwrap_or("query");
-    let Some(param) = f.evidence["param"].as_str().filter(|p| {
-        placement == "query" && rep.params.contains_key(*p)
-    }) else {
+    let Some(param) = f.evidence["param"]
+        .as_str()
+        .filter(|p| placement == "query" && rep.params.contains_key(*p))
+    else {
         return Verdict::NeedsRetry {
-            reason: "cannot establish an equivalent control without a replayed query parameter".into(),
+            reason: "cannot establish an equivalent control without a replayed query parameter"
+                .into(),
         };
     };
     let mut control_params = rep.params;
     control_params.insert(param.to_string(), "aegisbenign00".into());
-    let control = match probe.send(&rep.method, &rep.base_url, &control_params, &rep.headers, rep.body).await {
+    let control = match probe
+        .send(
+            &rep.method,
+            &rep.base_url,
+            &control_params,
+            &rep.headers,
+            rep.body,
+        )
+        .await
+    {
         Ok(control) if (200..300).contains(&control.status) => control,
-        Ok(control) => return Verdict::NeedsRetry {
-            reason: format!("equivalent control returned HTTP {}", control.status),
-        },
-        Err(_) => return Verdict::NeedsRetry { reason: "equivalent control probe failed".into() },
+        Ok(control) => {
+            return Verdict::NeedsRetry {
+                reason: format!("equivalent control returned HTTP {}", control.status),
+            }
+        }
+        Err(_) => {
+            return Verdict::NeedsRetry {
+                reason: "equivalent control probe failed".into(),
+            }
+        }
     };
     let mut shared_marker = false;
     for marker in &candidates {
@@ -476,17 +521,24 @@ pub(crate) async fn confirm_generic_replay(
         }
         if !control.body.contains(marker.as_str()) {
             return Verdict::Verified {
-                reproduction: format!("replayed {} {} -> marker '{marker}' absent in equivalent control", rep.method, rep.url),
+                reproduction: format!(
+                    "replayed {} {} -> marker '{marker}' absent in equivalent control",
+                    rep.method, rep.url
+                ),
             };
         }
         shared_marker = true;
     }
     if shared_marker {
         Verdict::NeedsRetry {
-            reason: "replay marker present in both exploit and equivalent control — cannot distinguish".into(),
+            reason:
+                "replay marker present in both exploit and equivalent control — cannot distinguish"
+                    .into(),
         }
     } else {
-        Verdict::Rejected { reason: "replay marker no longer present in exploit response".into() }
+        Verdict::Rejected {
+            reason: "replay marker no longer present in exploit response".into(),
+        }
     }
 }
 
@@ -518,9 +570,12 @@ pub async fn marker_replay(
     // the same URL (injection included) so the "absent in baseline" check
     // always failed for url-embedded payloads. Rebuild it as the same params
     // minus the evidence's injected parameter, with no forged headers.
-    let injected = f.evidence["param"]
-        .as_str()
-        .map(|p| p.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("").to_string());
+    let injected = f.evidence["param"].as_str().map(|p| {
+        p.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or("")
+            .to_string()
+    });
     let mut base_params = params.clone();
     if let Some(p) = injected.as_deref().filter(|p| !p.is_empty()) {
         base_params.remove(p);
@@ -575,7 +630,11 @@ mod tests {
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
-                stream.get_mut().write_all(response.as_bytes()).await.unwrap();
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
             }
         };
         let f = Finding {
@@ -608,7 +667,13 @@ mod tests {
             Verdict::NeedsRetry { reason }
                 if reason == "replay marker present in both exploit and equivalent control — cannot distinguish"
         ));
-        assert_eq!(requests, ["GET /?item=test HTTP/1.1", "GET /?item=aegisbenign00 HTTP/1.1"]);
+        assert_eq!(
+            requests,
+            [
+                "GET /?item=test HTTP/1.1",
+                "GET /?item=aegisbenign00 HTTP/1.1"
+            ]
+        );
     }
 
     #[tokio::test]

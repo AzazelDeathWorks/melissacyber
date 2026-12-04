@@ -1,0 +1,44 @@
+name: Defensive evaluation
+on:
+  push:
+    branches: ["wave-c/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  defensive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the evaluation toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt
+          rustup override set 1.100.1
+      - name: Prime locked dependencies
+        run: cargo fetch --locked
+      - name: Run offline quality and defensive integration gates
+        run: python3 scripts/defensive_gate.py --out wave-c-results
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: defensive-evaluation
+          path: wave-c-results/
+          if-no-files-found: error
+
+  dependency-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo install --locked cargo-audit --version 0.23.0
+      - run: cargo audit --json > rustsec.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rustsec
+          path: rustsec.json
+          if-no-files-found: error

@@ -47,24 +47,60 @@ pub struct SinkHit {
 /// subset; a scanner that pages the operator with noise is worse than
 /// none.
 const PATTERNS: &[(&str, SinkKind, &[&str])] = &[
-    ("strcpy(", SinkKind::MemoryUnsafe, &["c", "cpp", "cc", "h", "hpp"]),
-    ("strcat(", SinkKind::MemoryUnsafe, &["c", "cpp", "cc", "h", "hpp"]),
-    ("gets(", SinkKind::MemoryUnsafe, &["c", "cpp", "cc", "h", "hpp"]),
-    ("memcpy(", SinkKind::MemoryUnsafe, &["c", "cpp", "cc", "h", "hpp"]),
-    ("system(", SinkKind::CommandExec, &["c", "cpp", "cc", "h", "hpp", "py", "php"]),
-    ("popen(", SinkKind::CommandExec, &["c", "cpp", "cc", "h", "hpp"]),
+    (
+        "strcpy(",
+        SinkKind::MemoryUnsafe,
+        &["c", "cpp", "cc", "h", "hpp"],
+    ),
+    (
+        "strcat(",
+        SinkKind::MemoryUnsafe,
+        &["c", "cpp", "cc", "h", "hpp"],
+    ),
+    (
+        "gets(",
+        SinkKind::MemoryUnsafe,
+        &["c", "cpp", "cc", "h", "hpp"],
+    ),
+    (
+        "memcpy(",
+        SinkKind::MemoryUnsafe,
+        &["c", "cpp", "cc", "h", "hpp"],
+    ),
+    (
+        "system(",
+        SinkKind::CommandExec,
+        &["c", "cpp", "cc", "h", "hpp", "py", "php"],
+    ),
+    (
+        "popen(",
+        SinkKind::CommandExec,
+        &["c", "cpp", "cc", "h", "hpp"],
+    ),
     ("os.system(", SinkKind::CommandExec, &["py"]),
     ("subprocess.call(", SinkKind::CommandExec, &["py"]),
     ("exec(", SinkKind::CommandExec, &["py", "php"]),
     ("eval(", SinkKind::CommandExec, &["py", "php", "js", "ts"]),
     ("printf(user", SinkKind::FormatString, &["c", "cpp", "cc"]),
-    ("sprintf(", SinkKind::FormatString, &["c", "cpp", "cc", "h", "hpp"]),
+    (
+        "sprintf(",
+        SinkKind::FormatString,
+        &["c", "cpp", "cc", "h", "hpp"],
+    ),
     ("pickle.loads(", SinkKind::Deserialization, &["py"]),
     ("yaml.load(", SinkKind::Deserialization, &["py"]),
     ("unserialize(", SinkKind::Deserialization, &["php"]),
     ("ObjectInputStream", SinkKind::Deserialization, &["java"]),
-    ("execute(\"SELECT", SinkKind::QueryConcat, &["py", "js", "ts", "java"]),
-    ("+ \"SELECT", SinkKind::QueryConcat, &["py", "java", "js", "ts", "go"]),
+    (
+        "execute(\"SELECT",
+        SinkKind::QueryConcat,
+        &["py", "js", "ts", "java"],
+    ),
+    (
+        "+ \"SELECT",
+        SinkKind::QueryConcat,
+        &["py", "java", "js", "ts", "go"],
+    ),
 ];
 
 fn ext_of(p: &Path) -> String {
@@ -96,12 +132,19 @@ fn walk(root: &Path, dir: &Path, depth: usize, hits: &mut Vec<SinkHit>) {
     if depth > 8 {
         return;
     }
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in rd.flatten() {
         let p = e.path();
         let name = e.file_name().to_string_lossy().to_string();
         // never descend into build output or VCS — noise dominates signal
-        if name.starts_with('.') || matches!(name.as_str(), "target" | "node_modules" | "vendor" | "dist" | "build") {
+        if name.starts_with('.')
+            || matches!(
+                name.as_str(),
+                "target" | "node_modules" | "vendor" | "dist" | "build"
+            )
+        {
             continue;
         }
         if p.is_dir() {
@@ -114,11 +157,15 @@ fn walk(root: &Path, dir: &Path, depth: usize, hits: &mut Vec<SinkHit>) {
 
 fn scan_file(p: &Path, hits: &mut Vec<SinkHit>) {
     // cap file size: minified/generated megabyte blobs are not the target
-    let Ok(meta) = std::fs::metadata(p) else { return };
+    let Ok(meta) = std::fs::metadata(p) else {
+        return;
+    };
     if meta.len() > 512 * 1024 {
         return;
     }
-    let Ok(content) = std::fs::read_to_string(p) else { return };
+    let Ok(content) = std::fs::read_to_string(p) else {
+        return;
+    };
     let lang = ext_of(p);
     for (lineno, line) in content.lines().enumerate() {
         let trimmed = line.trim();

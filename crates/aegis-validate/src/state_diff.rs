@@ -90,9 +90,8 @@ fn collect_key_paths(v: &serde_json::Value, prefix: &str, out: &mut Vec<String>,
 /// are where reflections live, and reflections are not exploitation.
 pub fn skeleton_of(body: &str, content_type: &str) -> String {
     let trimmed = body.trim_start();
-    let jsonish = content_type.contains("json")
-        || trimmed.starts_with('{')
-        || trimmed.starts_with('[');
+    let jsonish =
+        content_type.contains("json") || trimmed.starts_with('{') || trimmed.starts_with('[');
     if jsonish {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
             let mut keys = vec![];
@@ -154,7 +153,11 @@ fn segments(skeleton: &str) -> Vec<&str> {
 
 pub fn diff(control: &ResponseShape, exploit: &ResponseShape) -> ShapeDiff {
     let len_ratio = if control.len == 0 {
-        if exploit.len == 0 { 1.0 } else { f64::INFINITY }
+        if exploit.len == 0 {
+            1.0
+        } else {
+            f64::INFINITY
+        }
     } else {
         exploit.len as f64 / control.len as f64
     };
@@ -205,9 +208,17 @@ mod tests {
         // A reflected canary appears in the page text — the tag structure
         // is identical. This is the classic surface-marker FP.
         let base = shape(200, "text/html", "<html><body><p>hello</p></body></html>");
-        let refl = shape(200, "text/html", "<html><body><p>aegisCANARY123</p></body></html>");
+        let refl = shape(
+            200,
+            "text/html",
+            "<html><body><p>aegisCANARY123</p></body></html>",
+        );
         let d = diff(&base, &refl);
-        assert!(d.skeleton_same, "skeletons: {} vs {}", base.skeleton, refl.skeleton);
+        assert!(
+            d.skeleton_same,
+            "skeletons: {} vs {}",
+            base.skeleton, refl.skeleton
+        );
         assert!(!significant(&d));
     }
 
@@ -228,7 +239,11 @@ mod tests {
     fn data_dump_structure_is_significant() {
         // Benign login page vs exploit that dumped a table — same status,
         // but the response grew a table/form structure the control lacks.
-        let base = shape(200, "text/html", "<html><body><form><input></form></body></html>");
+        let base = shape(
+            200,
+            "text/html",
+            "<html><body><form><input></form></body></html>",
+        );
         let dump = shape(
             200,
             "text/html",
@@ -243,7 +258,11 @@ mod tests {
     #[test]
     fn json_key_paths_diff() {
         let base = shape(200, "application/json", r#"{"user":"x","role":"y"}"#);
-        let leak = shape(200, "application/json", r#"{"user":"x","role":"y","password_hash":"z","sessions":[{"token":"t"}]}"#);
+        let leak = shape(
+            200,
+            "application/json",
+            r#"{"user":"x","role":"y","password_hash":"z","sessions":[{"token":"t"}]}"#,
+        );
         let d = diff(&base, &leak);
         assert!(significant(&d), "json structure leak should be significant");
     }
@@ -263,7 +282,11 @@ mod tests {
         // Volatile content length (rotating banner, timestamps) must not
         // certify anything by itself.
         let base = shape(200, "text/html", "<html><body><p>short</p></body></html>");
-        let longer = shape(200, "text/html", "<html><body><p>a much much much longer piece of text</p></body></html>");
+        let longer = shape(
+            200,
+            "text/html",
+            "<html><body><p>a much much much longer piece of text</p></body></html>",
+        );
         let d = diff(&base, &longer);
         assert!(!significant(&d));
     }

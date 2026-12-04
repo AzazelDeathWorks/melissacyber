@@ -17,17 +17,23 @@ impl Validator for XssValidator {
     }
 
     async fn validate(&self, f: &Finding) -> Verdict {
-        let has_url = f.evidence["url"].as_str().is_some()
-            || f.evidence["request"]["url"].as_str().is_some();
+        let has_url =
+            f.evidence["url"].as_str().is_some() || f.evidence["request"]["url"].as_str().is_some();
         if !has_url {
-            return Verdict::Rejected { reason: "evidence missing url".into() };
+            return Verdict::Rejected {
+                reason: "evidence missing url".into(),
+            };
         }
 
         let marker = format!("aegxs{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
         let payload = format!("\"><svg/onload={}>", marker);
         let resp = match send_value(&self.probe, &f.evidence, &payload).await {
             Ok(r) => r,
-            Err(e) => return Verdict::Rejected { reason: format!("probe failed: {e}") },
+            Err(e) => {
+                return Verdict::Rejected {
+                    reason: format!("probe failed: {e}"),
+                }
+            }
         };
 
         // Executing-context proof: the literal payload must come back

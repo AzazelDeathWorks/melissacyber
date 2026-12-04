@@ -22,10 +22,12 @@ impl Validator for SsrfValidator {
     }
 
     async fn validate(&self, f: &Finding) -> Verdict {
-        let has_url = f.evidence["url"].as_str().is_some()
-            || f.evidence["request"]["url"].as_str().is_some();
+        let has_url =
+            f.evidence["url"].as_str().is_some() || f.evidence["request"]["url"].as_str().is_some();
         if !has_url {
-            return Verdict::Rejected { reason: "evidence missing url".into() };
+            return Verdict::Rejected {
+                reason: "evidence missing url".into(),
+            };
         };
 
         let token = format!("ssrf{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);

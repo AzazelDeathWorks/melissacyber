@@ -16,10 +16,12 @@ impl Validator for SstiValidator {
     }
 
     async fn validate(&self, f: &Finding) -> Verdict {
-        let has_url = f.evidence["url"].as_str().is_some()
-            || f.evidence["request"]["url"].as_str().is_some();
+        let has_url =
+            f.evidence["url"].as_str().is_some() || f.evidence["request"]["url"].as_str().is_some();
         if !has_url {
-            return Verdict::Rejected { reason: "evidence missing url".into() };
+            return Verdict::Rejected {
+                reason: "evidence missing url".into(),
+            };
         }
         let send = |val: &str| {
             let probe = self.probe.clone();
@@ -29,7 +31,9 @@ impl Validator for SstiValidator {
         };
 
         let Ok(base) = send("aegisbase").await else {
-            return Verdict::Rejected { reason: "baseline probe failed".into() };
+            return Verdict::Rejected {
+                reason: "baseline probe failed".into(),
+            };
         };
         let marker = "476099"; // 691*689 — an improbable literal
         for payload in [
@@ -51,6 +55,8 @@ impl Validator for SstiValidator {
                 }
             }
         }
-        Verdict::Rejected { reason: "no template evaluation observed".into() }
+        Verdict::Rejected {
+            reason: "no template evaluation observed".into(),
+        }
     }
 }

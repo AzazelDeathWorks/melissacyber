@@ -5,9 +5,7 @@ use crate::probe::ProbeClient;
 use crate::validator::{send_value, Validator};
 use crate::verdict::Verdict;
 
-const FILE_SIGS: &[&str] = &[
-    "root:x:", "root:*:", "[boot loader]", "[extensions]",
-];
+const FILE_SIGS: &[&str] = &["root:x:", "root:*:", "[boot loader]", "[extensions]"];
 
 pub struct FilePathValidator {
     pub probe: ProbeClient,
@@ -20,10 +18,12 @@ impl Validator for FilePathValidator {
     }
 
     async fn validate(&self, f: &Finding) -> Verdict {
-        let has_url = f.evidence["url"].as_str().is_some()
-            || f.evidence["request"]["url"].as_str().is_some();
+        let has_url =
+            f.evidence["url"].as_str().is_some() || f.evidence["request"]["url"].as_str().is_some();
         if !has_url {
-            return Verdict::Rejected { reason: "evidence missing url".into() };
+            return Verdict::Rejected {
+                reason: "evidence missing url".into(),
+            };
         }
         let send = |val: &str| {
             let probe = self.probe.clone();
@@ -33,7 +33,9 @@ impl Validator for FilePathValidator {
         };
 
         let Ok(base) = send("nonexistent_aegis").await else {
-            return Verdict::Rejected { reason: "baseline probe failed".into() };
+            return Verdict::Rejected {
+                reason: "baseline probe failed".into(),
+            };
         };
         for payload in [
             "../../../../etc/passwd",
@@ -44,7 +46,10 @@ impl Validator for FilePathValidator {
             "file:///etc/passwd",
         ] {
             if let Ok(r) = send(payload).await {
-                if let Some(sig) = FILE_SIGS.iter().find(|s| r.body.contains(**s) && !base.body.contains(**s)) {
+                if let Some(sig) = FILE_SIGS
+                    .iter()
+                    .find(|s| r.body.contains(**s) && !base.body.contains(**s))
+                {
                     return Verdict::Verified {
                         reproduction: format!(
                             "injected {payload} -> file signature '{sig}' in response"
@@ -53,6 +58,8 @@ impl Validator for FilePathValidator {
                 }
             }
         }
-        Verdict::Rejected { reason: "no file content returned".into() }
+        Verdict::Rejected {
+            reason: "no file content returned".into(),
+        }
     }
 }

@@ -32,7 +32,9 @@ pub fn harness_for(hit: &SinkHit) -> Option<Harness> {
                 todo: "wire the crate's parser entry point into the fuzz_target body".into(),
             })
         }
-        "c" | "cpp" | "cc" if matches!(hit.kind, SinkKind::MemoryUnsafe | SinkKind::FormatString) => {
+        "c" | "cpp" | "cc"
+            if matches!(hit.kind, SinkKind::MemoryUnsafe | SinkKind::FormatString) =>
+        {
             let src = format!(
                 "// sink: {} ({}:{})\n#include <stdint.h>\n#include <stddef.h>\n#include <string.h>\n\nint LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {{\n    if (size == 0 || size > 4096) return 0;\n    char buf[4097];\n    memcpy(buf, data, size); buf[size] = 0;\n    /* TODO: pass buf into the function containing the sink */\n    (void)buf;\n    return 0;\n}}\n",
                 hit.pattern,

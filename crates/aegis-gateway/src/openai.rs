@@ -76,7 +76,9 @@ fn to_wire(m: &Message) -> Value {
 fn from_wire(v: &Value) -> Result<Message, ProviderError> {
     let msg = &v["choices"][0]["message"];
     if !msg.is_object() {
-        return Err(ProviderError::Unavailable("completion is missing choices[0].message".into()));
+        return Err(ProviderError::Unavailable(
+            "completion is missing choices[0].message".into(),
+        ));
     }
     let mut tool_calls = vec![];
     if let Some(calls) = msg["tool_calls"].as_array() {
@@ -93,7 +95,9 @@ fn from_wire(v: &Value) -> Result<Message, ProviderError> {
     }
     let content = msg["content"].as_str().unwrap_or("");
     if content.trim().is_empty() && tool_calls.is_empty() {
-        return Err(ProviderError::Unavailable("completion message is empty".into()));
+        return Err(ProviderError::Unavailable(
+            "completion message is empty".into(),
+        ));
     }
     Ok(Message {
         role: Role::Assistant,
@@ -138,9 +142,10 @@ impl LlmProvider for OpenAiProvider {
         if let Some(k) = &self.api_key {
             req = req.bearer_auth(k);
         }
-        let resp = req.send().await.map_err(|e| {
-            ProviderError::Unavailable(format!("request failed: {e}"))
-        })?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| ProviderError::Unavailable(format!("request failed: {e}")))?;
 
         let status = resp.status();
         if status.as_u16() == 401 || status.as_u16() == 403 {
@@ -192,7 +197,10 @@ mod tests {
             r#"{"choices":[{"message":{"content":" ","tool_calls":[]}}]}"#,
         ] {
             let value = serde_json::from_str(body).unwrap();
-            assert!(matches!(from_wire(&value), Err(ProviderError::Unavailable(_))));
+            assert!(matches!(
+                from_wire(&value),
+                Err(ProviderError::Unavailable(_))
+            ));
         }
         let valid = json!({"choices":[{"message":{"content":"done"}}]});
         assert_eq!(from_wire(&valid).unwrap().content, "done");

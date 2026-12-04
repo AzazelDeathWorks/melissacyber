@@ -42,7 +42,10 @@ pub fn classify(
         }
     }
     if status >= 500 && baseline.status < 500 {
-        return Some(format!("server error {status} vs baseline {}", baseline.status));
+        return Some(format!(
+            "server error {status} vs baseline {}",
+            baseline.status
+        ));
     }
     let shape = shape_of(status, headers, body);
     let d = diff(baseline, &shape);
@@ -62,7 +65,10 @@ pub fn dedup_key(status: u16, headers: &[(String, String)], body: &str) -> Strin
 }
 
 fn shape_key(shape: &ResponseShape) -> String {
-    format!("{}:{:?}:{}", shape.status, shape.content_type, shape.skeleton)
+    format!(
+        "{}:{:?}:{}",
+        shape.status, shape.content_type, shape.skeleton
+    )
 }
 
 /// Fuzz `param` on `url` from the probe's current session position.
@@ -84,8 +90,7 @@ pub async fn invivo_fuzz(
     let mut seen = std::collections::HashSet::new();
     let mut replayed = std::collections::HashSet::new();
     for input in inputs.iter().take(budget) {
-        let params: HashMap<String, String> =
-            [(param.to_string(), input.clone())].into();
+        let params: HashMap<String, String> = [(param.to_string(), input.clone())].into();
         let Ok(r) = probe.get(url, &params).await else {
             continue;
         };
@@ -100,8 +105,10 @@ pub async fn invivo_fuzz(
         let replay_slot = (shape.status, shape.content_type, shape.skeleton.len());
         let confirmed = if replayed.insert(replay_slot) {
             match probe.get(url, &params).await {
-                Ok(r2) => classify(&baseline, r2.status, &r2.headers, &r2.body).as_deref()
-                    == Some(reason.as_str()),
+                Ok(r2) => {
+                    classify(&baseline, r2.status, &r2.headers, &r2.body).as_deref()
+                        == Some(reason.as_str())
+                }
                 Err(_) => false,
             }
         } else {
@@ -153,27 +160,40 @@ mod tests {
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
-                stream.get_mut().write_all(response.as_bytes()).await.unwrap();
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
             }
         };
-        let probe = ProbeClient::new(None).unwrap().with_allow(Allowlist::new(&["127.0.0.1".into()]));
+        let probe = ProbeClient::new(None)
+            .unwrap()
+            .with_allow(Allowlist::new(&["127.0.0.1".into()]));
         let inputs = ["alpha".into(), "beta".into()];
         let anomalies = tokio::select! {
             anomalies = invivo_fuzz(&probe, &url, "item", &inputs, 2) => anomalies,
             () = server => unreachable!(),
         };
-        assert_eq!(requests, [
-            "GET /?item=aegisbenign00 HTTP/1.1",
-            "GET /?item=alpha HTTP/1.1",
-            "GET /?item=alpha HTTP/1.1",
-            "GET /?item=beta HTTP/1.1",
-        ]);
+        assert_eq!(
+            requests,
+            [
+                "GET /?item=aegisbenign00 HTTP/1.1",
+                "GET /?item=alpha HTTP/1.1",
+                "GET /?item=alpha HTTP/1.1",
+                "GET /?item=beta HTTP/1.1",
+            ]
+        );
         assert_eq!(anomalies.len(), 2);
         assert!(anomalies.iter().all(|a| !a.confirmed));
     }
 
     fn base() -> ResponseShape {
-        shape_of(200, &[("content-type".into(), "text/html".into())], "<html><body><p>ok</p></body></html>")
+        shape_of(
+            200,
+            &[("content-type".into(), "text/html".into())],
+            "<html><body><p>ok</p></body></html>",
+        )
     }
 
     #[test]
@@ -181,7 +201,13 @@ mod tests {
         // the T4 invariant: benign-shaped responses that merely reflect
         // input do not raise anomalies — volume without meaning is noise
         let body = "<html><body><p>results for aegisbenign00</p></body></html>";
-        assert!(classify(&base(), 200, &[("content-type".into(), "text/html".into())], body).is_none());
+        assert!(classify(
+            &base(),
+            200,
+            &[("content-type".into(), "text/html".into())],
+            body
+        )
+        .is_none());
     }
 
     #[test]
@@ -201,6 +227,12 @@ mod tests {
     #[test]
     fn structural_shift_is_anomalous() {
         let shifted = "<html><body><table><tr><td>1</td></tr><tr><td>2</td></tr></table><ul><li>a</li></ul><div><span>x</span></div><form><input></form><script>var x;</script></body></html>";
-        assert!(classify(&base(), 200, &[("content-type".into(), "text/html".into())], shifted).is_some());
+        assert!(classify(
+            &base(),
+            200,
+            &[("content-type".into(), "text/html".into())],
+            shifted
+        )
+        .is_some());
     }
 }

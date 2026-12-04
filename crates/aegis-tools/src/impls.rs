@@ -103,8 +103,7 @@ impl Tool for HttpTool {
     }
     async fn call(&self, args: Value) -> Result<ToolOutput, ToolError> {
         let url = arg_str(&args, "url")?;
-        let parsed = reqwest::Url::parse(url)
-            .map_err(|e| ToolError::Sandbox(e.to_string()))?;
+        let parsed = reqwest::Url::parse(url).map_err(|e| ToolError::Sandbox(e.to_string()))?;
         let host = parsed.host_str().unwrap_or("");
         if !self.allow.allows(host) {
             return Err(ToolError::ScopeViolation(host.into()));
@@ -126,9 +125,11 @@ impl Tool for HttpTool {
                 }
             }
             // Inject stored session cookies unless caller set Cookie.
-            let has_cookie = redirect.forward_header("cookie") && args["headers"].as_object().map(|h| {
-                h.keys().any(|k| k.eq_ignore_ascii_case("cookie"))
-            }).unwrap_or(false);
+            let has_cookie = redirect.forward_header("cookie")
+                && args["headers"]
+                    .as_object()
+                    .map(|h| h.keys().any(|k| k.eq_ignore_ascii_case("cookie")))
+                    .unwrap_or(false);
             if !has_cookie {
                 if let Some(ck) = redirect.stored_cookie(&url, &self.session.lock().unwrap()) {
                     req = req.header("cookie", ck);
@@ -137,16 +138,18 @@ impl Tool for HttpTool {
             if let Some(b) = &body {
                 req = req.body(b.clone());
             }
-            let r = req.send().await.map_err(|e| ToolError::Sandbox(e.to_string()))?;
+            let r = req
+                .send()
+                .await
+                .map_err(|e| ToolError::Sandbox(e.to_string()))?;
             if hops >= 5 {
                 break r;
             }
-            let loc = r
-                .headers()
-                .get("location")
-                .and_then(|v| v.to_str().ok());
-            let Some(next) = redirect.next(r.status().as_u16(), &url, loc, &mut body)
-                .map_err(|e| ToolError::Sandbox(e.to_string()))? else {
+            let loc = r.headers().get("location").and_then(|v| v.to_str().ok());
+            let Some(next) = redirect
+                .next(r.status().as_u16(), &url, loc, &mut body)
+                .map_err(|e| ToolError::Sandbox(e.to_string()))?
+            else {
                 break r;
             };
             let nhost = next.host_str().unwrap_or("");
@@ -354,8 +357,12 @@ impl Tool for ValidatorSubmitTool {
             FindingClass::SessionJwt
         } else if c.contains("idor") || c.contains("authz") {
             FindingClass::AuthzIdor
-        } else if c.contains("cmd") || c.contains("command inj") || c.contains("rce")
-            || c.contains("os inject") || c.contains("code exec") {
+        } else if c.contains("cmd")
+            || c.contains("command inj")
+            || c.contains("rce")
+            || c.contains("os inject")
+            || c.contains("code exec")
+        {
             FindingClass::CmdInjection
         } else if c.contains("xxe") {
             FindingClass::Xxe
@@ -379,15 +386,24 @@ impl Tool for ValidatorSubmitTool {
             FindingClass::Crypto
         } else if c.contains("crash") {
             FindingClass::Crash
-        } else if c.contains("traversal") || c.contains("lfi") || c.contains("rfi")
-            || c.contains("file read") || c.contains("file_read") || c.contains("path") {
+        } else if c.contains("traversal")
+            || c.contains("lfi")
+            || c.contains("rfi")
+            || c.contains("file read")
+            || c.contains("file_read")
+            || c.contains("path")
+        {
             FindingClass::FilePath
         } else if c.contains("secret") || c.contains("api_key") || c.contains("api key") {
             FindingClass::Secrets
         } else if c.contains("host") && c.contains("header") {
             FindingClass::HostHeader
-        } else if c.contains("disclosure") || c.contains("info") || c.contains("leak")
-            || c.contains("exposure") || c.contains("debug") {
+        } else if c.contains("disclosure")
+            || c.contains("info")
+            || c.contains("leak")
+            || c.contains("exposure")
+            || c.contains("debug")
+        {
             FindingClass::InfoDisclosure
         } else if c.contains("auth") || c.contains("login") || c.contains("bypass") {
             FindingClass::Authn
@@ -556,8 +572,7 @@ impl Tool for AuthLoginTool {
     }
     async fn call(&self, args: Value) -> Result<ToolOutput, ToolError> {
         let url = arg_str(&args, "url")?;
-        let parsed = reqwest::Url::parse(url)
-            .map_err(|e| ToolError::Sandbox(e.to_string()))?;
+        let parsed = reqwest::Url::parse(url).map_err(|e| ToolError::Sandbox(e.to_string()))?;
         let host = parsed.host_str().unwrap_or("").to_string();
         if !self.allow.allows(&host) {
             return Err(ToolError::ScopeViolation(host));
@@ -611,7 +626,10 @@ impl Tool for AuthLoginTool {
                 }
             }
         }
-        let resp = req.send().await.map_err(|e| ToolError::Sandbox(e.to_string()))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| ToolError::Sandbox(e.to_string()))?;
         let mut cookies = vec![];
         for v in resp.headers().get_all("set-cookie") {
             if let Ok(s) = v.to_str() {
@@ -633,12 +651,19 @@ impl Tool for AuthLoginTool {
             serde_json::from_str::<Value>(&body)
                 .ok()
                 .and_then(|v| {
-                    v["token"].as_str().or_else(|| v["access_token"].as_str()).map(String::from)
+                    v["token"]
+                        .as_str()
+                        .or_else(|| v["access_token"].as_str())
+                        .map(String::from)
                 })
                 .map(|t| format!("__bearer__={t}"))
         };
         if let Some(c) = &stored {
-            self.session.lock().unwrap().cookies.insert(host.clone(), c.clone());
+            self.session
+                .lock()
+                .unwrap()
+                .cookies
+                .insert(host.clone(), c.clone());
         }
         out(json!({
             "status": status,
@@ -782,16 +807,11 @@ impl Tool for PortScanTool {
         }
         let ports: Vec<u16> = args["ports"]
             .as_str()
-            .map(|s| {
-                s.split(',')
-                    .filter_map(|p| p.trim().parse().ok())
-                    .collect()
-            })
+            .map(|s| s.split(',').filter_map(|p| p.trim().parse().ok()).collect())
             .unwrap_or_else(|| {
                 vec![
-                    21, 22, 23, 25, 53, 80, 110, 139, 143, 443, 445, 993, 995,
-                    1433, 1521, 3306, 3389, 5432, 5900, 6379, 8000, 8080, 8443,
-                    9200,
+                    21, 22, 23, 25, 53, 80, 110, 139, 143, 443, 445, 993, 995, 1433, 1521, 3306,
+                    3389, 5432, 5900, 6379, 8000, 8080, 8443, 9200,
                 ]
             });
         let mut open = vec![];
@@ -853,8 +873,7 @@ impl Tool for WebInspectTool {
     }
     async fn call(&self, args: Value) -> Result<ToolOutput, ToolError> {
         let url = arg_str(&args, "url")?;
-        let parsed = reqwest::Url::parse(url)
-            .map_err(|e| ToolError::Sandbox(e.to_string()))?;
+        let parsed = reqwest::Url::parse(url).map_err(|e| ToolError::Sandbox(e.to_string()))?;
         let host = parsed.host_str().unwrap_or("");
         if !self.allow.allows(host) {
             return Err(ToolError::ScopeViolation(host.into()));
@@ -906,7 +925,9 @@ pub struct FileWriteTool {
 fn confined(dir: &PathBuf, name: &str) -> Result<PathBuf, ToolError> {
     let p = dir.join(name);
     if name.contains("..") {
-        return Err(ToolError::ScopeViolation("path escapes artifacts dir".into()));
+        return Err(ToolError::ScopeViolation(
+            "path escapes artifacts dir".into(),
+        ));
     }
     Ok(p)
 }
@@ -976,8 +997,7 @@ impl Tool for BrowserTool {
     }
     async fn call(&self, args: Value) -> Result<ToolOutput, ToolError> {
         let url = arg_str(&args, "url")?;
-        let parsed = reqwest::Url::parse(url)
-            .map_err(|e| ToolError::Sandbox(e.to_string()))?;
+        let parsed = reqwest::Url::parse(url).map_err(|e| ToolError::Sandbox(e.to_string()))?;
         let host = parsed.host_str().unwrap_or("");
         if !self.allow.allows(host) {
             return Err(ToolError::ScopeViolation(host.into()));
@@ -1155,9 +1175,17 @@ impl Tool for PayloadMutatorTool {
         out_v.push(urlencoding(p));
         out_v.push(urlencoding(&urlencoding(p)));
         out_v.push(base64ish(p));
-        out_v.push(p.chars().map(|c| format!("%{:02x}", c as u32)).collect::<String>());
+        out_v.push(
+            p.chars()
+                .map(|c| format!("%{:02x}", c as u32))
+                .collect::<String>(),
+        );
         out_v.push(case_alt(p));
-        out_v.push(p.chars().map(|c| format!("&#x{:x};", c as u32)).collect::<String>());
+        out_v.push(
+            p.chars()
+                .map(|c| format!("&#x{:x};", c as u32))
+                .collect::<String>(),
+        );
         let p = p.to_string();
         // comment-split for sqli/xss bypass
         if p.contains(' ') {
@@ -1191,9 +1219,18 @@ fn base64ish(s: &str) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut o = String::new();
     for c in s.as_bytes().chunks(3) {
-        let b = [c.first().copied().unwrap_or(0), c.get(1).copied().unwrap_or(0), c.get(2).copied().unwrap_or(0)];
+        let b = [
+            c.first().copied().unwrap_or(0),
+            c.get(1).copied().unwrap_or(0),
+            c.get(2).copied().unwrap_or(0),
+        ];
         let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-        for (sh, ok) in [(18, true), (12, c.len() > 1), (6, c.len() > 2), (0, c.len() > 3)] {
+        for (sh, ok) in [
+            (18, true),
+            (12, c.len() > 1),
+            (6, c.len() > 2),
+            (0, c.len() > 3),
+        ] {
             if ok {
                 o.push(T[((n >> sh) & 63) as usize] as char);
             } else {
@@ -1206,7 +1243,13 @@ fn base64ish(s: &str) -> String {
 fn case_alt(s: &str) -> String {
     s.chars()
         .enumerate()
-        .map(|(i, c)| if i % 2 == 0 { c.to_ascii_lowercase() } else { c.to_ascii_uppercase() })
+        .map(|(i, c)| {
+            if i % 2 == 0 {
+                c.to_ascii_lowercase()
+            } else {
+                c.to_ascii_uppercase()
+            }
+        })
         .collect()
 }
 
@@ -1245,13 +1288,28 @@ impl Tool for DefineTool {
         let tpl = arg_str(&args, "command_template")?;
         // Policy review: no destructive primitives, no network out except
         // through normal channels (curl allowed — egress proxy enforces scope).
-        let banned = ["rm -rf /", ":(){", "mkfs", "dd if=", "shutdown", "reboot", "kill -9 -1", "> /dev/sd"];
+        let banned = [
+            "rm -rf /",
+            ":(){",
+            "mkfs",
+            "dd if=",
+            "shutdown",
+            "reboot",
+            "kill -9 -1",
+            "> /dev/sd",
+        ];
         if banned.iter().any(|b| tpl.contains(b)) {
-            return Err(ToolError::Policy("template rejected by policy review".into()));
+            return Err(ToolError::Policy(
+                "template rejected by policy review".into(),
+            ));
         }
         let arg_names = args["arg_names"]
             .as_array()
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default();
         let tool = DynTool {
             spec: ToolSpec {
@@ -1287,7 +1345,10 @@ impl Tool for DynTool {
         let mut cmd = self.template.clone();
         for n in &self.arg_names {
             let v = args[n].as_str().unwrap_or("");
-            cmd = cmd.replace(&format!("{{{n}}}"), &format!("'{}'", v.replace('\'', "'\\''")));
+            cmd = cmd.replace(
+                &format!("{{{n}}}"),
+                &format!("'{}'", v.replace('\'', "'\\''")),
+            );
         }
         self.backend
             .exec(&self.handle, &[&cmd])
@@ -1344,7 +1405,7 @@ impl Tool for BrowserSteerTool {
             .await
             .map_err(ToolError::Sandbox)?;
         let run = self.run_steps(&mut cdp, url, wait, &args).await;
-        let _ = cdp.close().await;
+        cdp.close().await.map_err(ToolError::Sandbox)?;
         let (dom, final_url, results) = run?;
         let text: String = {
             let mut t = String::new();
@@ -1425,7 +1486,13 @@ impl BrowserSteerTool {
                         Ok(png) => {
                             let safe: String = name
                                 .chars()
-                                .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                                .map(|c| {
+                                    if c.is_alphanumeric() || c == '-' || c == '_' {
+                                        c
+                                    } else {
+                                        '_'
+                                    }
+                                })
                                 .collect();
                             std::fs::create_dir_all(&self.shots_dir).ok();
                             let path = self.shots_dir.join(format!("{safe}.png"));
@@ -1454,16 +1521,16 @@ impl BrowserSteerTool {
 const EXT_MAX_BYTES: usize = 24 * 1024;
 
 async fn run_ext(bin: &str, args: &[String], timeout_s: u64) -> Result<String, ToolError> {
-    let spawn = tokio::process::Command::new(bin)
-        .args(args)
-        .output();
+    let spawn = tokio::process::Command::new(bin).args(args).output();
     let res = match tokio::time::timeout(std::time::Duration::from_secs(timeout_s), spawn).await {
         Ok(r) => r,
         Err(_) => return Err(ToolError::Timeout),
     };
     let out = res.map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            ToolError::Sandbox(format!("{bin} not installed — install it or use the native tools"))
+            ToolError::Sandbox(format!(
+                "{bin} not installed — install it or use the native tools"
+            ))
         } else {
             ToolError::Net(format!("{bin} spawn failed: {e}"))
         }
@@ -1487,7 +1554,8 @@ fn valid_port_spec(p: &str) -> bool {
 fn valid_word_list(w: &str) -> bool {
     !w.is_empty()
         && w.len() < 200
-        && w.chars().all(|c| c.is_ascii_alphanumeric() || c == ',' || c == '-' || c == '_')
+        && w.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == ',' || c == '-' || c == '_')
 }
 
 fn host_of(url: &str) -> Option<String> {
@@ -1522,7 +1590,10 @@ impl Tool for NmapScanTool {
         if !self.allow.allows(host) {
             return Err(ToolError::ScopeViolation(host.into()));
         }
-        if host.chars().any(|c| !(c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == ':' || c == '/')) {
+        if host
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == ':' || c == '/'))
+        {
             return Err(ToolError::Sandbox("invalid host characters".into()));
         }
         let deep = args["profile"].as_str() == Some("deep");
@@ -1585,10 +1656,14 @@ impl Tool for NucleiScanTool {
             return Err(ToolError::ScopeViolation(host));
         }
         let mut argv: Vec<String> = vec![
-            "-u".into(), url.to_string(),
-            "-jsonl".into(), "-silent".into(),
-            "-timeout".into(), "10".into(),
-            "-rl".into(), "50".into(),
+            "-u".into(),
+            url.to_string(),
+            "-jsonl".into(),
+            "-silent".into(),
+            "-timeout".into(),
+            "10".into(),
+            "-rl".into(),
+            "50".into(),
             "-no-color".into(),
         ];
         if let Some(sev) = args["severity"].as_str() {
@@ -1649,12 +1724,16 @@ impl Tool for SqlmapConfirmTool {
             return Err(ToolError::ScopeViolation(host));
         }
         let mut argv: Vec<String> = vec![
-            "-u".into(), url.to_string(),
+            "-u".into(),
+            url.to_string(),
             "--batch".into(),
-            "--level".into(), "2".into(),
-            "--risk".into(), "1".into(),
+            "--level".into(),
+            "2".into(),
+            "--risk".into(),
+            "1".into(),
             "--smart".into(),
-            "-v".into(), "0".into(),
+            "-v".into(),
+            "0".into(),
             "--disable-color".into(),
         ];
         if let Some(p) = args["param"].as_str() {
@@ -1690,7 +1769,10 @@ mod tests {
         for limit in [EXT_MAX_BYTES, 64 * 1024] {
             let prefix = "a".repeat(limit - 1);
             let output = format!("{prefix}é");
-            assert_eq!(truncate_output(output, limit, "[truncated]"), format!("{prefix}[truncated]"));
+            assert_eq!(
+                truncate_output(output, limit, "[truncated]"),
+                format!("{prefix}[truncated]")
+            );
             let exact = "a".repeat(limit);
             assert_eq!(truncate_output(exact.clone(), limit, "[truncated]"), exact);
         }
@@ -1699,9 +1781,15 @@ mod tests {
     #[test]
     fn csrf_token_extracted_both_attr_orders() {
         let a = r#"<form><input type="hidden" name="user_token" value="abc123"/></form>"#;
-        assert_eq!(extract_input_value(a, "user_token").as_deref(), Some("abc123"));
+        assert_eq!(
+            extract_input_value(a, "user_token").as_deref(),
+            Some("abc123")
+        );
         let b = r#"<input value='tok99' name='user_token' type='hidden'>"#;
-        assert_eq!(extract_input_value(b, "user_token").as_deref(), Some("tok99"));
+        assert_eq!(
+            extract_input_value(b, "user_token").as_deref(),
+            Some("tok99")
+        );
         let c = r#"<input type="hidden" name="other" value="x">"#;
         assert_eq!(extract_input_value(c, "user_token"), None);
     }

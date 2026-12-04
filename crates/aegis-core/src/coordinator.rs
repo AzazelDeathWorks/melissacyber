@@ -67,10 +67,7 @@ impl Coordinator {
                                     .or_else(|| {
                                         p["name"].as_str().map(|n| Param {
                                             name: n.to_string(),
-                                            r#in: p["in"]
-                                                .as_str()
-                                                .unwrap_or("query")
-                                                .to_string(),
+                                            r#in: p["in"].as_str().unwrap_or("query").to_string(),
                                         })
                                     })
                             })
@@ -115,7 +112,9 @@ impl Coordinator {
         let mut hits = vec![];
         if let Ok(rd) = std::fs::read_dir(packs_dir) {
             for e in rd.flatten() {
-                let Ok(txt) = std::fs::read_to_string(e.path()) else { continue };
+                let Ok(txt) = std::fs::read_to_string(e.path()) else {
+                    continue;
+                };
                 if !txt.contains("validators:") || !txt.contains(vn) {
                     continue;
                 }

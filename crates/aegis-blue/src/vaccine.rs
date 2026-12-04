@@ -4,17 +4,33 @@
 //! Patch generation stays advisory in Faz 2 (LLM-optional); the
 //! detection+replay half is fully deterministic.
 
-use crate::detection::{evaluate_rule, sigma_for, suricata_for, with_recorded_request, DetectionRule, RuleFormat};
-use crate::patch::PatchProposal;
+use crate::detection::{
+    evaluate_rule, sigma_for, suricata_for, with_recorded_request, DetectionRule, RuleFormat,
+};
+use crate::patch::PatchAdvisory;
 use crate::replay::{DetectionReplay, DetectionReplayStatus, ReplayResult};
 use aegis_validate::{Finding, FindingClass, Verdict};
 use std::path::Path;
 
 #[derive(Debug, serde::Serialize)]
 pub struct BlueReport {
+    #[serde(serialize_with = "rule_index")]
     pub detections: Vec<DetectionRule>,
     pub replays: Vec<ReplayResult>,
-    pub patch_advisories: Vec<PatchProposal>,
+    pub patch_advisories: Vec<PatchAdvisory>,
+}
+
+// Raw rule files can contain request literals. Public reports only index them.
+fn rule_index<S: serde::Serializer>(
+    rules: &[DetectionRule],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq;
+    let mut list = serializer.serialize_seq(Some(rules.len()))?;
+    for rule in rules {
+        list.serialize_element(&serde_json::json!({"id":rule.id,"finding_id":rule.finding_id,"format":rule.format,"attck":rule.attck}))?;
+    }
+    list.end()
 }
 
 fn remediation(f: &Finding) -> String {
@@ -61,8 +77,12 @@ pub fn run_blue(
         ] {
             let (rule_id, evaluation) = match artifact {
                 Ok(rule) => {
-                    std::fs::write(det_dir.join(format!("{}.{extension}", rule.id)), &rule.content)?;
-                    let evaluation = with_recorded_request(f, |request| evaluate_rule(&rule, request));
+                    std::fs::write(
+                        det_dir.join(format!("{}.{extension}", rule.id)),
+                        &rule.content,
+                    )?;
+                    let evaluation =
+                        with_recorded_request(f, |request| evaluate_rule(&rule, request));
                     let id = rule.id;
                     report.detections.push(rule);
                     (Some(id), evaluation)
@@ -72,22 +92,30 @@ pub fn run_blue(
             let (status, detail) = match evaluation {
                 Ok(true) => (DetectionReplayStatus::Matched, None),
                 Ok(false) => (DetectionReplayStatus::NoMatch, None),
-                Err(err) => (DetectionReplayStatus::CouldNotEvaluate, Some(err.to_string())),
+                Err(err) => (
+                    DetectionReplayStatus::CouldNotEvaluate,
+                    Some(err.to_string()),
+                ),
             };
-            rules.push(DetectionReplay { rule_id, format, status, detail });
+            rules.push(DetectionReplay {
+                rule_id,
+                format,
+                status,
+                detail,
+            });
         }
         report.replays.push(ReplayResult {
             finding_id: f.id,
             exploit_blocked: false, // target unpatched — honest answer
-            alert_fired: rules.iter().any(|rule| rule.status == DetectionReplayStatus::Matched),
+            alert_fired: rules
+                .iter()
+                .any(|rule| rule.status == DetectionReplayStatus::Matched),
             rules,
         });
 
         // 3. Patch advisory (fix guidance; code diffs land with repo targets).
-        report.patch_advisories.push(PatchProposal {
-            id: uuid::Uuid::new_v4(),
+        report.patch_advisories.push(PatchAdvisory {
             finding_id: f.id,
-            diff: String::new(),
             rationale: remediation(f),
         });
     }

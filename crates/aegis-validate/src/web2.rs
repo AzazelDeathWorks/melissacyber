@@ -5,7 +5,6 @@ use crate::probe::ProbeClient;
 use crate::validator::{evidence_headers, send_value, send_value_nofollow, Validator};
 use crate::verdict::Verdict;
 
-
 fn ev_str<'a>(f: &'a Finding, keys: &[&'a str]) -> &'a str {
     for k in keys {
         if let Some(v) = f.evidence[*k].as_str() {
@@ -36,7 +35,11 @@ impl Validator for OpenRedirectValidator {
         // the Location header IS the proof.
         let r = match send_value_nofollow(&self.probe, &f.evidence, &val).await {
             Ok(r) => r,
-            Err(e) => return Verdict::Rejected { reason: format!("probe failed: {e}") },
+            Err(e) => {
+                return Verdict::Rejected {
+                    reason: format!("probe failed: {e}"),
+                }
+            }
         };
         let loc = r
             .headers
@@ -83,10 +86,14 @@ impl Validator for HostHeaderValidator {
             .await;
         let r = match r {
             Ok(r) => r,
-            Err(e) => return Verdict::Rejected { reason: format!("probe failed: {e}") },
+            Err(e) => {
+                return Verdict::Rejected {
+                    reason: format!("probe failed: {e}"),
+                }
+            }
         };
-        let reflected = r.body.contains(marker)
-            || r.headers.iter().any(|(_, v)| v.contains(marker));
+        let reflected =
+            r.body.contains(marker) || r.headers.iter().any(|(_, v)| v.contains(marker));
         if reflected {
             Verdict::Verified {
                 reproduction: format!(
@@ -105,8 +112,15 @@ impl Validator for HostHeaderValidator {
 // ---------- secrets in response ----------
 
 const SECRET_RE_SUGGESTIVE: &[&str] = &[
-    "-----BEGIN", "AKIA", "ghp_", "xoxb-", "sk_live_", "AIza",
-    "private_key", "password\":", "api_key\":",
+    "-----BEGIN",
+    "AKIA",
+    "ghp_",
+    "xoxb-",
+    "sk_live_",
+    "AIza",
+    "private_key",
+    "password\":",
+    "api_key\":",
 ];
 
 pub struct SecretsValidator {
@@ -126,9 +140,19 @@ impl Validator for SecretsValidator {
             // replay claimed response marker via the evidence request
             ev_str(f, &["payload"]).to_string()
         };
-        let r = match send_value(&self.probe, &f.evidence, &ev_str(f, &["payload"]).to_string()).await {
+        let r = match send_value(
+            &self.probe,
+            &f.evidence,
+            &ev_str(f, &["payload"]).to_string(),
+        )
+        .await
+        {
             Ok(r) => r,
-            Err(e) => return Verdict::Rejected { reason: format!("probe failed: {e}") },
+            Err(e) => {
+                return Verdict::Rejected {
+                    reason: format!("probe failed: {e}"),
+                }
+            }
         };
         let hit = if needle.len() >= 4 && r.body.contains(&needle) {
             Some(format!("expected marker '{needle}'"))
@@ -140,7 +164,10 @@ impl Validator for SecretsValidator {
         };
         match hit {
             Some(h) => Verdict::Verified {
-                reproduction: format!("secret exposure verified ({h}) in response from {}", ev_str(f, &["url"])),
+                reproduction: format!(
+                    "secret exposure verified ({h}) in response from {}",
+                    ev_str(f, &["url"])
+                ),
             },
             None => Verdict::Rejected {
                 reason: "no secret signature or claimed marker in replayed response".into(),
@@ -177,7 +204,17 @@ impl Validator for CsrfValidator {
         let body = ev_str(f, &["body"]);
         let r = self
             .probe
-            .send(&method, &url, &Default::default(), &hdrs, if body.is_empty() { None } else { Some(body.to_string()) })
+            .send(
+                &method,
+                &url,
+                &Default::default(),
+                &hdrs,
+                if body.is_empty() {
+                    None
+                } else {
+                    Some(body.to_string())
+                },
+            )
             .await;
         match r {
             Ok(r) if (200..400).contains(&r.status) => Verdict::Verified {
@@ -211,7 +248,9 @@ impl Validator for IdorValidator {
         // different from an error/empty page.
         let alt = ev_str(f, &["alt_id", "payload"]).to_string();
         if alt.is_empty() {
-            return Verdict::Rejected { reason: "evidence lacks alt_id".into() };
+            return Verdict::Rejected {
+                reason: "evidence lacks alt_id".into(),
+            };
         }
         // REST object ids live in the path (/orders/1002), not the query
         // string — solvers rarely set in:"path". When the evidence URL
@@ -219,14 +258,22 @@ impl Validator for IdorValidator {
         // the baseline equals the probe, killing real IDORs. Force path
         // injection in that case.
         let mut evidence = f.evidence.clone();
-        let url_str = evidence["url"].as_str().or_else(|| evidence["request"]["url"].as_str()).unwrap_or("");
-        let inj_missing = evidence["in"].as_str().is_none() && evidence["request"]["in"].as_str().is_none();
+        let url_str = evidence["url"]
+            .as_str()
+            .or_else(|| evidence["request"]["url"].as_str())
+            .unwrap_or("");
+        let inj_missing =
+            evidence["in"].as_str().is_none() && evidence["request"]["in"].as_str().is_none();
         if inj_missing && !url_str.contains('?') {
             evidence["in"] = serde_json::Value::String("path".into());
         }
         let r = match send_value(&self.probe, &evidence, &alt).await {
             Ok(r) => r,
-            Err(e) => return Verdict::Rejected { reason: format!("probe failed: {e}") },
+            Err(e) => {
+                return Verdict::Rejected {
+                    reason: format!("probe failed: {e}"),
+                }
+            }
         };
         // Baseline: a clearly-invalid object id at the same injection
         // point. IDOR proof = alt object returns real content that the
@@ -242,7 +289,10 @@ impl Validator for IdorValidator {
             && r.body != base_body
             // ignore echoes of the ids themselves when comparing
             && r.body.replace(&alt, "") != base_body.replace("-1", "").replace("aegis-nonexistent-object", "");
-        let rich = r.body.len() > 40 || f.evidence["expect"].as_str().is_some_and(|m| r.body.contains(m));
+        let rich = r.body.len() > 40
+            || f.evidence["expect"]
+                .as_str()
+                .is_some_and(|m| r.body.contains(m));
         if r.status == 200 && (differs || (base_body.is_empty() && rich)) {
             Verdict::Verified {
                 reproduction: format!(
@@ -253,7 +303,10 @@ impl Validator for IdorValidator {
             }
         } else {
             Verdict::Rejected {
-                reason: format!("alt object indistinguishable from invalid-id baseline (status {})", r.status),
+                reason: format!(
+                    "alt object indistinguishable from invalid-id baseline (status {})",
+                    r.status
+                ),
             }
         }
     }
@@ -276,7 +329,9 @@ impl Validator for FileUploadValidator {
         let expect = ev_str(f, &["expect", "marker"]).to_string();
         let url = ev_str(f, &["url"]).to_string();
         if expect.len() < 4 || url.is_empty() {
-            return Verdict::Rejected { reason: "evidence lacks fetch url/marker".into() };
+            return Verdict::Rejected {
+                reason: "evidence lacks fetch url/marker".into(),
+            };
         }
         let hdrs = evidence_headers(f);
         match self.probe.get2(&url, &Default::default(), &hdrs).await {
@@ -303,7 +358,8 @@ const DESER_SIGS: &[&str] = &[
     "Marshal.load",
     "readObject",
     "InvocationTargetException",
-    "O:8:", "rO0",
+    "O:8:",
+    "rO0",
 ];
 
 pub struct DeserValidator {
@@ -320,11 +376,17 @@ impl Validator for DeserValidator {
         // payload; a deserialization engine's own error confirms the sink.
         let payload = ev_str(f, &["payload"]).to_string();
         if payload.is_empty() {
-            return Verdict::Rejected { reason: "evidence lacks payload".into() };
+            return Verdict::Rejected {
+                reason: "evidence lacks payload".into(),
+            };
         }
         let r = match send_value(&self.probe, &f.evidence, &payload).await {
             Ok(r) => r,
-            Err(e) => return Verdict::Rejected { reason: format!("probe failed: {e}") },
+            Err(e) => {
+                return Verdict::Rejected {
+                    reason: format!("probe failed: {e}"),
+                }
+            }
         };
         if let Some(sig) = DESER_SIGS.iter().find(|s| r.body.contains(**s)) {
             return Verdict::Verified {
@@ -335,9 +397,7 @@ impl Validator for DeserValidator {
             };
         }
         // timing alternative
-        if f.evidence["delay_ms"].as_u64().is_some_and(|d| d > 2000)
-            && r.elapsed.as_secs() >= 2
-        {
+        if f.evidence["delay_ms"].as_u64().is_some_and(|d| d > 2000) && r.elapsed.as_secs() >= 2 {
             return Verdict::Verified {
                 reproduction: format!(
                     "deserialization timing confirmed: replay elapsed {:?}",
@@ -382,7 +442,14 @@ impl Validator for RaceValidator {
                 body.to_string(),
             );
             set.spawn(async move {
-                p.send(&m, &u, &Default::default(), &h, if b.is_empty() { None } else { Some(b.clone()) }).await
+                p.send(
+                    &m,
+                    &u,
+                    &Default::default(),
+                    &h,
+                    if b.is_empty() { None } else { Some(b.clone()) },
+                )
+                .await
             });
         }
         let mut hits = 0usize;
@@ -429,7 +496,9 @@ impl Validator for BusinessLogicValidator {
         let expect = ev_str(f, &["expect"]).to_string();
         let payload = ev_str(f, &["payload"]).to_string();
         if expect.len() < 4 || payload.is_empty() {
-            return Verdict::Rejected { reason: "evidence lacks payload/expect".into() };
+            return Verdict::Rejected {
+                reason: "evidence lacks payload/expect".into(),
+            };
         }
         match send_value(&self.probe, &f.evidence, &payload).await {
             Ok(r) if r.body.contains(&expect) => Verdict::Verified {
@@ -440,7 +509,9 @@ impl Validator for BusinessLogicValidator {
             Ok(_) => Verdict::Rejected {
                 reason: "invariant marker absent after replay".into(),
             },
-            Err(e) => Verdict::Rejected { reason: format!("probe failed: {e}") },
+            Err(e) => Verdict::Rejected {
+                reason: format!("probe failed: {e}"),
+            },
         }
     }
 }

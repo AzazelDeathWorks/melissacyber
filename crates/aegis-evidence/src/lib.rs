@@ -3,6 +3,7 @@
 //! Every action logged, every artifact hashed (Nebula pattern). Reports:
 //! Markdown/PDF/SARIF with runnable PoCs — bug-bounty grade.
 
+pub mod bundle;
 pub mod report;
 pub mod store;
 

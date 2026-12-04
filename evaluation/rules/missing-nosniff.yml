@@ -1,0 +1,10 @@
+title: Successful GET response without a valid nosniff header
+logsource:
+  category: webserver
+detection:
+  success:
+    cs-method: GET
+    sc-status: 200
+  protected:
+    nosniff: true
+  condition: success and not protected

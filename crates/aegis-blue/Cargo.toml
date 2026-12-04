@@ -9,9 +9,12 @@ repository.workspace = true
 
 [dependencies]
 serde = { workspace = true }
+serde_yaml = { workspace = true }
+aegis-evidence = { path = "../aegis-evidence" }
+sha2 = "0.10"
+similar = "2.7"
 tracing = { workspace = true }
 serde_json = { workspace = true }
-serde_yaml = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 async-trait = { workspace = true }

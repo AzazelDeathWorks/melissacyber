@@ -17,7 +17,7 @@ pub struct Cdp {
     >,
     next_id: u64,
     child: Child,
-    profile_dir: std::path::PathBuf,
+    profile_dir: tempfile::TempDir,
     /// Console/log events observed while waiting for command replies.
     pub events: Vec<String>,
 }
@@ -25,8 +25,10 @@ pub struct Cdp {
 impl Cdp {
     /// Launch headless chrome and attach to the first page target.
     pub async fn launch(chrome: &str) -> Result<Self, String> {
-        let profile_dir =
-            std::path::PathBuf::from(format!("/tmp/aegis-steer-{}", uuid::Uuid::new_v4()));
+        let profile_dir = tempfile::Builder::new()
+            .prefix("aegis-steer-")
+            .tempdir()
+            .map_err(|e| e.to_string())?;
         let child = tokio::process::Command::new(chrome)
             .args([
                 "--headless=new",
@@ -34,20 +36,25 @@ impl Cdp {
                 "--no-sandbox",
                 "--remote-debugging-port=0",
                 "--disable-dev-shm-usage",
-                &format!("--user-data-dir={}", profile_dir.display()),
+                &format!("--user-data-dir={}", profile_dir.path().display()),
                 "about:blank",
             ])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
             .spawn()
             .map_err(|e| format!("chrome spawn: {e}"))?;
 
         // DevToolsActivePort file tells us the picked port.
-        let port_file = profile_dir.join("DevToolsActivePort");
+        let port_file = profile_dir.path().join("DevToolsActivePort");
         let deadline = Instant::now() + Duration::from_secs(8);
         let port = loop {
             if let Ok(txt) = std::fs::read_to_string(&port_file) {
-                if let Some(p) = txt.lines().next().and_then(|l| l.trim().parse::<u16>().ok()) {
+                if let Some(p) = txt
+                    .lines()
+                    .next()
+                    .and_then(|l| l.trim().parse::<u16>().ok())
+                {
                     break p;
                 }
             }
@@ -65,11 +72,7 @@ impl Cdp {
             .map_err(|e| e.to_string())?;
         let ws_url = list
             .as_array()
-            .and_then(|a| {
-                a.iter()
-                    .find(|t| t["type"] == "page")
-                    .or_else(|| a.first())
-            })
+            .and_then(|a| a.iter().find(|t| t["type"] == "page").or_else(|| a.first()))
             .and_then(|t| t["webSocketDebuggerUrl"].as_str().map(String::from))
             .ok_or("no CDP page target")?;
 
@@ -124,10 +127,7 @@ impl Cdp {
         // wait for readyState complete (bounded)
         let deadline = Instant::now() + Duration::from_millis(wait_ms.max(1000));
         while Instant::now() < deadline {
-            if let Ok(v) = self
-                .eval("document.readyState")
-                .await
-            {
+            if let Ok(v) = self.eval("document.readyState").await {
                 if v.as_str() == Some("complete") {
                     return Ok(());
                 }
@@ -183,8 +183,30 @@ impl Cdp {
             .map_err(|e| e.to_string())
     }
 
-    pub async fn close(mut self) {
-        let _ = self.child.kill().await;
-        let _ = std::fs::remove_dir_all(&self.profile_dir);
+    pub async fn close(mut self) -> Result<(), String> {
+        // A hard kill can strand Chrome subprocesses that recreate profile files
+        // while the owner removes them. Let the browser flush and reap them first.
+        let message = json!({"id":self.next_id,"method":"Browser.close","params":{}});
+        let closing = tokio::time::timeout(Duration::from_secs(5), async {
+            self.ws
+                .send(Message::Text(message.to_string()))
+                .await
+                .map_err(|e| e.to_string())?;
+            let status = self.child.wait().await.map_err(|e| e.to_string())?;
+            if !status.success() {
+                return Err(format!("browser shutdown returned {status}"));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap_or_else(|_| Err("browser shutdown timed out".to_owned()));
+        if closing.is_err() && self.child.id().is_some() {
+            self.child
+                .kill()
+                .await
+                .map_err(|e| format!("browser cleanup failed: {e}"))?;
+        }
+        self.profile_dir.close().map_err(|e| e.to_string())?;
+        closing
     }
 }

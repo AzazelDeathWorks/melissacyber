@@ -123,7 +123,12 @@ impl PatternLibrary {
         }
         let doc_tokens: Vec<Vec<String>> = docs
             .iter()
-            .map(|p| tokens(&format!("{} {} {}", p.vuln_class, p.context_signature, p.payload_template)))
+            .map(|p| {
+                tokens(&format!(
+                    "{} {} {}",
+                    p.vuln_class, p.context_signature, p.payload_template
+                ))
+            })
             .collect();
         // document frequency → idf
         let mut df: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -152,7 +157,10 @@ impl PatternLibrary {
             .map(|(p, ts)| {
                 let d = tfidf(ts);
                 let dnorm: f64 = d.values().map(|v| v * v).sum::<f64>().sqrt().max(1e-9);
-                let dot: f64 = q.iter().map(|(t, qv)| qv * d.get(t).copied().unwrap_or(0.0)).sum();
+                let dot: f64 = q
+                    .iter()
+                    .map(|(t, qv)| qv * d.get(t).copied().unwrap_or(0.0))
+                    .sum();
                 (dot / (qnorm * dnorm), *p)
             })
             .filter(|(s, _)| *s > 0.0)
