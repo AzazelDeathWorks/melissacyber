@@ -2,15 +2,17 @@
 //! -> verified findings -> report.
 
 use crate::coordinator::{Coordinator, EndpointTask, Param, MVP_CLASSES};
-use aegis_validate::FindingClass;
 use crate::prompts;
 use crate::runner::run_agent;
 use aegis_gateway::LlmProvider;
 use aegis_kg::KnowledgeGraph;
-use aegis_knowledge::selfop::{append_trajectory, shaped_reward, severity_weight, trajectory_path, SelfOp};
+use aegis_knowledge::selfop::{
+    append_trajectory, severity_weight, shaped_reward, trajectory_path, SelfOp,
+};
 use aegis_knowledge::PatternLibrary;
 use aegis_scope::Scope;
-use aegis_tools::{Spend, SpawnRequest, ToolRegistry};
+use aegis_tools::{SpawnRequest, Spend, ToolRegistry};
+use aegis_validate::FindingClass;
 use aegis_validate::{Finding, ValidatorRegistry, Verdict};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -120,7 +122,10 @@ pub type ProviderFor = Arc<dyn Fn(&str) -> Option<Arc<dyn LlmProvider>> + Send +
 /// injectable parameter, with the vuln classes each name plausibly maps
 /// to — keeps coverage bounded instead of the full class matrix.
 const PARAM_GUESSES: &[(&str, &[FindingClass])] = &[
-    ("q", &[FindingClass::Sqli, FindingClass::Xss, FindingClass::Ssti]),
+    (
+        "q",
+        &[FindingClass::Sqli, FindingClass::Xss, FindingClass::Ssti],
+    ),
     ("search", &[FindingClass::Xss, FindingClass::Sqli]),
     ("id", &[FindingClass::Sqli, FindingClass::AuthzIdor]),
     ("u", &[FindingClass::Sqli]),
@@ -190,36 +195,39 @@ pub async fn run_engagement(
     // --- Wave 1: discovery ---
     if !ctx.skip_discovery {
         info!("engagement: discovery wave");
-    if let Some(p) = provider_for("discovery") {
-        let outcome = run_agent(
-            p,
-            &ctx.registry,
-            "discovery",
-            prompts::discovery_system(&ctx.scope),
-            "Map the target's attack surface. Enumerate endpoints and \
+        if let Some(p) = provider_for("discovery") {
+            let outcome = run_agent(
+                p,
+                &ctx.registry,
+                "discovery",
+                prompts::discovery_system(&ctx.scope),
+                "Map the target's attack surface. Enumerate endpoints and \
              parameters; record every endpoint in the KG (kg_write, \
              kind=endpoint, data={url, params:[{name,in}]} — 'in' is \
              query|form|body|json|header|path."
-                .into(),
-            ctx.discovery_turns,
-            ctx.spend.clone(),
-            ctx.prices.get("discovery").copied(),
-            ctx.policy.as_deref(),
-        )
-        .await?;
-        info!(turns = outcome.turns, reason = %outcome.finished_reason, "discovery done");
-        jlog(&journal, serde_json::json!({"event":"discovery","turns":outcome.turns,"reason":outcome.finished_reason}));
-        let tid = Uuid::new_v4();
-        let _ = std::fs::write(
-            ctx.traces_dir.join(format!("discovery-{tid}.jsonl")),
-            outcome
-                .transcript
-                .iter()
-                .map(|m| serde_json::to_string(m).unwrap_or_default())
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
-    }
+                    .into(),
+                ctx.discovery_turns,
+                ctx.spend.clone(),
+                ctx.prices.get("discovery").copied(),
+                ctx.policy.as_deref(),
+            )
+            .await?;
+            info!(turns = outcome.turns, reason = %outcome.finished_reason, "discovery done");
+            jlog(
+                &journal,
+                serde_json::json!({"event":"discovery","turns":outcome.turns,"reason":outcome.finished_reason}),
+            );
+            let tid = Uuid::new_v4();
+            let _ = std::fs::write(
+                ctx.traces_dir.join(format!("discovery-{tid}.jsonl")),
+                outcome
+                    .transcript
+                    .iter()
+                    .map(|m| serde_json::to_string(m).unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+        }
     } // !skip_discovery
 
     let mut tasks = Coordinator::endpoint_tasks(&ctx.kg.lock().unwrap());
@@ -231,31 +239,83 @@ pub async fn run_engagement(
     // the "not found" baseline; anything deviating is a real endpoint.
     if let Some(probe) = &ctx.probe {
         const COMMON_PATHS: &[&str] = &[
-            "/admin", "/login", "/api", "/api/v1", "/api/health", "/api/calc",
-            "/api/exec", "/api/run", "/api/status", "/api/users", "/backup",
-            "/backup/config.json", "/robots.txt", "/sitemap.xml", "/health",
-            "/status", "/internal-status", "/server-status", "/metrics",
-            "/config", "/.env", "/flag", "/ping", "/upload", "/debug", "/test",
-            "/console", "/docs", "/swagger.json", "/openapi.json",
-            "/actuator", "/actuator/health", "/graphql",
+            "/admin",
+            "/login",
+            "/api",
+            "/api/v1",
+            "/api/health",
+            "/api/calc",
+            "/api/exec",
+            "/api/run",
+            "/api/status",
+            "/api/users",
+            "/backup",
+            "/backup/config.json",
+            "/robots.txt",
+            "/sitemap.xml",
+            "/health",
+            "/status",
+            "/internal-status",
+            "/server-status",
+            "/metrics",
+            "/config",
+            "/.env",
+            "/flag",
+            "/ping",
+            "/upload",
+            "/debug",
+            "/test",
+            "/console",
+            "/docs",
+            "/swagger.json",
+            "/openapi.json",
+            "/actuator",
+            "/actuator/health",
+            "/graphql",
         ];
         let mut known: HashSet<String> = tasks.iter().map(|t| t.url.clone()).collect();
         // POST-only sinks (CSRF forms, upload, order/buy endpoints) return
         // 404 to GET — probe a second list with POST so they surface.
         const COMMON_POST_PATHS: &[&str] = &[
-            "/upload", "/import", "/login", "/register", "/api/login",
-            "/api/upload", "/api/import", "/order", "/buy", "/shop/buy",
-            "/checkout", "/cart", "/comment", "/feedback", "/subscribe",
-            "/account/change-email", "/account/update", "/profile",
-            "/graphql", "/api/graphql",
+            "/upload",
+            "/import",
+            "/login",
+            "/register",
+            "/api/login",
+            "/api/upload",
+            "/api/import",
+            "/order",
+            "/buy",
+            "/shop/buy",
+            "/checkout",
+            "/cart",
+            "/comment",
+            "/feedback",
+            "/subscribe",
+            "/account/change-email",
+            "/account/update",
+            "/profile",
+            "/graphql",
+            "/api/graphql",
         ];
         for t in &ctx.scope.targets {
             let base = t.value.trim_end_matches('/');
-            let probe_url = format!("{base}/aegis-mine-{:x}", std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().subsec_nanos());
+            let probe_url = format!(
+                "{base}/aegis-mine-{:x}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .subsec_nanos()
+            );
             let baseline = probe.get(&probe_url, &Default::default()).await.ok();
             let baseline_post = probe
-                .send("POST", &probe_url, &Default::default(), &[], Some(String::new()))
+                .send(
+                    "POST",
+                    &probe_url,
+                    &Default::default(),
+                    &[],
+                    Some(String::new()),
+                )
                 .await
                 .ok();
             for path in COMMON_PATHS {
@@ -274,7 +334,10 @@ pub async fn run_engagement(
                     if differs {
                         info!(url = %url, status = r.status, "surface mining hit");
                         known.insert(url.clone());
-                        tasks.push(EndpointTask { url, params: vec![] });
+                        tasks.push(EndpointTask {
+                            url,
+                            params: vec![],
+                        });
                     }
                 }
             }
@@ -297,7 +360,10 @@ pub async fn run_engagement(
                     if differs {
                         info!(url = %url, status = r.status, "surface mining hit (POST)");
                         known.insert(url.clone());
-                        tasks.push(EndpointTask { url, params: vec![] });
+                        tasks.push(EndpointTask {
+                            url,
+                            params: vec![],
+                        });
                     }
                 }
             }
@@ -314,11 +380,17 @@ pub async fn run_engagement(
                 url: t.value.clone(),
                 params: PARAM_GUESSES
                     .iter()
-                    .map(|(n, _)| Param { name: n.to_string(), r#in: "query".into() })
+                    .map(|(n, _)| Param {
+                        name: n.to_string(),
+                        r#in: "query".into(),
+                    })
                     .collect(),
             });
         }
-        warn!(synthesized = tasks.len(), "discovery empty — synthesized fallback tasks");
+        warn!(
+            synthesized = tasks.len(),
+            "discovery empty — synthesized fallback tasks"
+        );
     }
 
     // --- Wave 2: solver swarm (bounded parallel, fresh context each) ---
@@ -340,7 +412,10 @@ pub async fn run_engagement(
                 for class in *classes {
                     jobs.push((
                         task.clone(),
-                        Param { name: pname.to_string(), r#in: "query".into() },
+                        Param {
+                            name: pname.to_string(),
+                            r#in: "query".into(),
+                        },
                         *class,
                     ));
                 }
@@ -368,7 +443,11 @@ pub async fn run_engagement(
     {
         let mut seen: HashSet<(String, String, String)> = HashSet::new();
         jobs.retain(|(t, p, c)| {
-            seen.insert((t.url.clone(), p.name.clone(), format!("{c:?}").to_lowercase()))
+            seen.insert((
+                t.url.clone(),
+                p.name.clone(),
+                format!("{c:?}").to_lowercase(),
+            ))
         });
     }
     // Coverage-aware scheduling: sort by class prior alone clusters the
@@ -379,10 +458,15 @@ pub async fn run_engagement(
     {
         let lib = ctx.patterns.lock().unwrap();
         let class_key = |c: &FindingClass| format!("{c:?}").to_lowercase();
-        let mut by_class: std::collections::HashMap<String, std::collections::VecDeque<(EndpointTask, Param, FindingClass)>> =
-            std::collections::HashMap::new();
+        let mut by_class: std::collections::HashMap<
+            String,
+            std::collections::VecDeque<(EndpointTask, Param, FindingClass)>,
+        > = std::collections::HashMap::new();
         for job in jobs.drain(..) {
-            by_class.entry(class_key(&job.2)).or_default().push_back(job);
+            by_class
+                .entry(class_key(&job.2))
+                .or_default()
+                .push_back(job);
         }
         let mut class_order: Vec<String> = by_class.keys().cloned().collect();
         class_order.sort_by_key(|c| std::cmp::Reverse(lib.class_prior(c)));
@@ -408,12 +492,19 @@ pub async fn run_engagement(
         .scope
         .targets
         .iter()
-        .find_map(|t| reqwest::Url::parse(&t.value).ok().and_then(|u| u.host_str().map(String::from)))
+        .find_map(|t| {
+            reqwest::Url::parse(&t.value)
+                .ok()
+                .and_then(|u| u.host_str().map(String::from))
+        })
         .unwrap_or_default();
     let few_shot = ctx.patterns.lock().unwrap().few_shot_for(&target_host, 5);
     // objective key -> (selfop variant id, class context), so verdicts can
     // reward the prompt variant that produced them in the right context.
-    let variant_map = Arc::new(Mutex::new(std::collections::HashMap::<String, (String, String)>::new()));
+    let variant_map = Arc::new(Mutex::new(std::collections::HashMap::<
+        String,
+        (String, String),
+    >::new()));
     let mut handles = vec![];
     let attempted_jobs = Arc::new(Mutex::new(HashSet::new()));
     let mut solver_runs = 0usize;
@@ -479,23 +570,29 @@ pub async fn run_engagement(
             }
             // Semantic recall (pgvector-equivalent): retrieve patterns
             // similar to THIS objective, not just the top host patterns.
-            let recalled = ctx
-                .patterns
-                .lock()
-                .unwrap()
-                .semantic_hints(&target_host, &format!("{} {} {:?}", task.url, param.name, class), 3);
-            let hint_block = if !recalled.is_empty() { recalled } else { few_shot.clone() };
+            let recalled = ctx.patterns.lock().unwrap().semantic_hints(
+                &target_host,
+                &format!("{} {} {:?}", task.url, param.name, class),
+                3,
+            );
+            let hint_block = if !recalled.is_empty() {
+                recalled
+            } else {
+                few_shot.clone()
+            };
             if !hint_block.is_empty() {
-                objective.push_str(&format!("\nVerified patterns from past engagements:\n{hint_block}"));
+                objective.push_str(&format!(
+                    "\nVerified patterns from past engagements:\n{hint_block}"
+                ));
             }
             let class_ctx = format!("{class:?}").to_lowercase();
             let variant = ctx.selfop.lock().unwrap().pick_ctx(&class_ctx);
             let mut sys_extra = String::new();
             if let Some((vid, hint)) = variant {
-                variant_map
-                    .lock()
-                    .unwrap()
-                    .insert(format!("{}|{}|{:?}", task.url, param.name, class), (vid, class_ctx.clone()));
+                variant_map.lock().unwrap().insert(
+                    format!("{}|{}|{:?}", task.url, param.name, class),
+                    (vid, class_ctx.clone()),
+                );
                 if !hint.is_empty() {
                     sys_extra = format!("\n\nStrategy hint (self-evolved): {hint}");
                 }
@@ -559,7 +656,18 @@ pub async fn run_engagement(
         let policy = ctx.policy.clone();
         sweep_handles.push(tokio::spawn(async move {
             let _p = permit.acquire().await.unwrap();
-            let r = run_agent(provider, &reg, "solver", sys, objective, turns, spend, price, policy.as_deref()).await;
+            let r = run_agent(
+                provider,
+                &reg,
+                "solver",
+                sys,
+                objective,
+                turns,
+                spend,
+                price,
+                policy.as_deref(),
+            )
+            .await;
             if let Ok(o) = &r {
                 let tid = Uuid::new_v4();
                 let _ = std::fs::write(
@@ -574,7 +682,12 @@ pub async fn run_engagement(
             r
         }));
     }
-    info!(solver_runs, sweeps = sweep_jobs.len(), samples = ctx.samples, "solver wave spawned");
+    info!(
+        solver_runs,
+        sweeps = sweep_jobs.len(),
+        samples = ctx.samples,
+        "solver wave spawned"
+    );
 
     // Bounty-hunter sidecar (dual-mode): one unscripted free agent that
     // hunts like a human researcher — intuition, chaining, no checklist.
@@ -586,7 +699,13 @@ pub async fn run_engagement(
             let spend = ctx.spend.clone();
             let policy = ctx.policy.clone();
             let tdir = ctx.traces_dir.clone();
-            let targets = ctx.scope.targets.iter().map(|t| t.value.clone()).collect::<Vec<_>>().join(", ");
+            let targets = ctx
+                .scope
+                .targets
+                .iter()
+                .map(|t| t.value.clone())
+                .collect::<Vec<_>>()
+                .join(", ");
             handles.push(tokio::spawn(async move {
                 let r = run_agent(
                     provider, &reg, "solver", sys,
@@ -663,12 +782,17 @@ pub async fn run_engagement(
             // request path can never be reproduced — kill before burning
             // critic+validator budget on it.
             let has_sink = !f.evidence["url"].as_str().unwrap_or("").is_empty()
-                || !f.evidence["request"]["url"].as_str().unwrap_or("").is_empty();
+                || !f.evidence["request"]["url"]
+                    .as_str()
+                    .unwrap_or("")
+                    .is_empty();
             if !has_sink {
                 *rej.lock().unwrap() += 1;
                 *pfk.lock().unwrap() += 1;
-                rejl.lock().unwrap()
-                    .push((f.title.clone(), "unreachable: evidence has no request url".into()));
+                rejl.lock().unwrap().push((
+                    f.title.clone(),
+                    "unreachable: evidence has no request url".into(),
+                ));
                 return;
             }
             // Critic gate (LLM, advisory): slop filter before determinism.
@@ -698,7 +822,8 @@ pub async fn run_engagement(
                     info!(title = %f.title, "finding killed by critic");
                     *rej.lock().unwrap() += 1;
                     *ck.lock().unwrap() += 1;
-                    rejl.lock().unwrap()
+                    rejl.lock()
+                        .unwrap()
                         .push((f.title.clone(), "killed by critic".into()));
                     return;
                 }
@@ -733,18 +858,23 @@ pub async fn run_engagement(
                     match &verdict {
                         Verdict::NeedsRetry { reason } => {
                             *rej.lock().unwrap() += 1;
-                            rejl.lock().unwrap()
+                            rejl.lock()
+                                .unwrap()
                                 .push((f.title.clone(), format!("unstable: {reason}")));
                         }
                         Verdict::Informational { note } => {
                             *inf.lock().unwrap() += 1;
-                            rejl.lock().unwrap()
+                            rejl.lock()
+                                .unwrap()
                                 .push((f.title.clone(), format!("informational: {note}")));
                         }
                         Verdict::Verified { reproduction } => {
                             // Second-verifier pass for high/critical: one
                             // independent re-validate before it enters the report.
-                            if matches!(f.severity, aegis_validate::Severity::High | aegis_validate::Severity::Critical) {
+                            if matches!(
+                                f.severity,
+                                aegis_validate::Severity::High | aegis_validate::Severity::Critical
+                            ) {
                                 // Re-run the SAME pipeline that produced the
                                 // verdict — class validator first, generic
                                 // rescue second. Re-running only the class
@@ -753,8 +883,12 @@ pub async fn run_engagement(
                                 if matches!(again, Verdict::Rejected { .. })
                                     && f.class != aegis_validate::FindingClass::Other
                                 {
-                                    if let Some(gen) = validators.get(&aegis_validate::FindingClass::Other) {
-                                        if let Verdict::Verified { reproduction } = gen.validate(&f).await {
+                                    if let Some(gen) =
+                                        validators.get(&aegis_validate::FindingClass::Other)
+                                    {
+                                        if let Verdict::Verified { reproduction } =
+                                            gen.validate(&f).await
+                                        {
                                             again = Verdict::Verified { reproduction };
                                         }
                                     }
@@ -774,17 +908,32 @@ pub async fn run_engagement(
                                 .as_str()
                                 .or_else(|| f.evidence["request"]["url"].as_str())
                                 .unwrap_or("");
-                            let parsed = reqwest::Url::parse(url.split('?').next().unwrap_or(url)).ok();
-                            let host = parsed.as_ref().and_then(|u| u.host_str()).unwrap_or("").to_string();
-                            let path = parsed.as_ref().map(|u| u.path().to_string()).unwrap_or_else(|| url.to_string());
+                            let parsed =
+                                reqwest::Url::parse(url.split('?').next().unwrap_or(url)).ok();
+                            let host = parsed
+                                .as_ref()
+                                .and_then(|u| u.host_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let path = parsed
+                                .as_ref()
+                                .map(|u| u.path().to_string())
+                                .unwrap_or_else(|| url.to_string());
                             let param = f.evidence["param"].as_str().unwrap_or("");
                             patterns.lock().unwrap().record(
                                 &format!("{:?}", f.class).to_lowercase(),
                                 &format!("{}{}?{}=", host, path, param),
                                 reproduction,
                             );
-                            if let Some((vid, cctx)) = variant_map.lock().unwrap()
-                                .get(&format!("{}|{}|{:?}", f.evidence["url"].as_str().unwrap_or(""), param, f.class))
+                            if let Some((vid, cctx)) = variant_map
+                                .lock()
+                                .unwrap()
+                                .get(&format!(
+                                    "{}|{}|{:?}",
+                                    f.evidence["url"].as_str().unwrap_or(""),
+                                    param,
+                                    f.class
+                                ))
                                 .cloned()
                             {
                                 let w = severity_weight(&format!("{:?}", f.severity));
@@ -808,8 +957,15 @@ pub async fn run_engagement(
                             }
                         }
                         Verdict::Rejected { reason } => {
-                            if let Some((vid, cctx)) = variant_map.lock().unwrap()
-                                .get(&format!("{}|{}|{:?}", f.evidence["url"].as_str().unwrap_or(""), f.evidence["param"].as_str().unwrap_or(""), f.class))
+                            if let Some((vid, cctx)) = variant_map
+                                .lock()
+                                .unwrap()
+                                .get(&format!(
+                                    "{}|{}|{:?}",
+                                    f.evidence["url"].as_str().unwrap_or(""),
+                                    f.evidence["param"].as_str().unwrap_or(""),
+                                    f.class
+                                ))
                                 .cloned()
                             {
                                 let r = shaped_reward(false, true, 0.0);
@@ -832,8 +988,7 @@ pub async fn run_engagement(
                             }
                             info!(title=%f.title,%reason,"finding rejected");
                             *rej.lock().unwrap() += 1;
-                            rejl.lock().unwrap()
-                                .push((f.title.clone(), reason.clone()));
+                            rejl.lock().unwrap().push((f.title.clone(), reason.clone()));
                         }
                         Verdict::Preview { .. } => {}
                     }
@@ -841,7 +996,8 @@ pub async fn run_engagement(
                 }
                 None => {
                     *rej.lock().unwrap() += 1;
-                    rejl.lock().unwrap()
+                    rejl.lock()
+                        .unwrap()
                         .push((f.title.clone(), format!("no validator for {:?}", f.class)));
                     warn!(class=?f.class,"no validator for class — dropped");
                 }
@@ -852,19 +1008,19 @@ pub async fn run_engagement(
         // queue — validate up to 8 findings concurrently.
         let mut set: JoinSet<()> = JoinSet::new();
         let spawn_h = |f: Finding,
-                           set: &mut JoinSet<()>,
-                           validators: &Arc<ValidatorRegistry>,
-                           rej: &Arc<Mutex<usize>>,
-                           rejl: &Arc<Mutex<Vec<(String, String)>>>,
-                           tx: &mpsc::Sender<(Finding, Verdict)>,
-                           critic: &Option<Arc<dyn LlmProvider>>,
-                           patterns: &Arc<Mutex<PatternLibrary>>,
-                           vmap: &Arc<Mutex<std::collections::HashMap<String, (String, String)>>>,
-                           sop: &Arc<Mutex<SelfOp>>,
-                           cand: &Arc<Mutex<usize>>,
-                           pfk: &Arc<Mutex<usize>>,
-                           ck: &Arc<Mutex<usize>>,
-                           inf: &Arc<Mutex<usize>>| {
+                       set: &mut JoinSet<()>,
+                       validators: &Arc<ValidatorRegistry>,
+                       rej: &Arc<Mutex<usize>>,
+                       rejl: &Arc<Mutex<Vec<(String, String)>>>,
+                       tx: &mpsc::Sender<(Finding, Verdict)>,
+                       critic: &Option<Arc<dyn LlmProvider>>,
+                       patterns: &Arc<Mutex<PatternLibrary>>,
+                       vmap: &Arc<Mutex<std::collections::HashMap<String, (String, String)>>>,
+                       sop: &Arc<Mutex<SelfOp>>,
+                       cand: &Arc<Mutex<usize>>,
+                       pfk: &Arc<Mutex<usize>>,
+                       ck: &Arc<Mutex<usize>>,
+                       inf: &Arc<Mutex<usize>>| {
             set.spawn(handle(
                 f,
                 validators.clone(),
@@ -889,9 +1045,22 @@ pub async fn run_engagement(
             }
             if stopping {
                 match findings_rx.try_recv() {
-                    Ok(f) => {
-                        spawn_h(f, &mut set, &validators, &rej, &rejl, &tx_verified, &critic, &patterns, &variant_map_intake, &selfop_intake, &cand, &pfk, &ck, &inf)
-                    }
+                    Ok(f) => spawn_h(
+                        f,
+                        &mut set,
+                        &validators,
+                        &rej,
+                        &rejl,
+                        &tx_verified,
+                        &critic,
+                        &patterns,
+                        &variant_map_intake,
+                        &selfop_intake,
+                        &cand,
+                        &pfk,
+                        &ck,
+                        &inf,
+                    ),
                     Err(_) => break,
                 }
                 continue;
@@ -914,8 +1083,7 @@ pub async fn run_engagement(
     let ctx_resume_keys = ctx.resume_keys.clone();
     let collect = tokio::spawn(async move {
         let mut verified: Vec<(Finding, Verdict)> = vec![];
-        let mut seen: HashSet<(String, String, String)> =
-            ctx_resume_keys.lock().unwrap().clone();
+        let mut seen: HashSet<(String, String, String)> = ctx_resume_keys.lock().unwrap().clone();
         while let Some(fv) = rx_verified.recv().await {
             if matches!(fv.1, Verdict::Verified { .. }) {
                 vsf.lock().unwrap().push((fv.0.clone(), fv.1.clone()));
@@ -979,7 +1147,10 @@ pub async fn run_engagement(
         }
         if since_hit >= EARLY_STOP_AFTER {
             abort_rest = true;
-            info!(since_hit, "diminishing returns — cancelling remaining solver runs");
+            info!(
+                since_hit,
+                "diminishing returns — cancelling remaining solver runs"
+            );
         }
     }
     for h in sweep_handles {
@@ -996,7 +1167,13 @@ pub async fn run_engagement(
             .unwrap()
             .iter()
             .map(|(f, _)| {
-                let u = f.evidence["url"].as_str().unwrap_or("").split('?').next().unwrap_or("").to_string();
+                let u = f.evidence["url"]
+                    .as_str()
+                    .unwrap_or("")
+                    .split('?')
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
                 (format!("{:?}", f.class).to_lowercase(), u)
             })
             .collect();
@@ -1004,9 +1181,9 @@ pub async fn run_engagement(
             let path = reqwest::Url::parse(&r.url)
                 .map(|u| u.path().to_string())
                 .unwrap_or_else(|_| r.url.clone());
-            let hits = verified_keys.iter().any(|(c, u)| {
-                *c == r.class && (u.ends_with(&path) || r.url.ends_with(u))
-            });
+            let hits = verified_keys
+                .iter()
+                .any(|(c, u)| *c == r.class && (u.ends_with(&path) || r.url.ends_with(u)));
             if hits {
                 search.verify(r);
             } else {
@@ -1063,7 +1240,9 @@ pub async fn run_engagement(
             let url = f.evidence["url"].as_str().unwrap_or("?");
             let param = f.evidence["param"].as_str().unwrap_or("");
             for (stage, obj) in crate::search::milestone_followups(
-                &format!("{:?}", f.class).to_lowercase(), url, param,
+                &format!("{:?}", f.class).to_lowercase(),
+                url,
+                param,
             ) {
                 follow_ups.push(format!(
                     "[milestone:{stage}] {obj} Submit via validator_submit."
@@ -1094,7 +1273,10 @@ pub async fn run_engagement(
         let kg = ctx.kg.lock().unwrap();
         let solver_state = crate::state::encode_state(&kg, &tested, &v, 10);
         let report_state = crate::state::encode_state(&kg, &attempted_jobs.lock().unwrap(), &v, 10);
-        (crate::state::render_for_solver(&solver_state), crate::state::render(&report_state))
+        (
+            crate::state::render_for_solver(&solver_state),
+            crate::state::render(&report_state),
+        )
     };
     for objective in follow_ups.iter().take(4) {
         if solver_runs >= ctx.budget.max_agents || ctx.budget.exhausted() {
@@ -1102,7 +1284,10 @@ pub async fn run_engagement(
         }
         // Milestone/post-exploitation objectives are the hardest reasoning
         // work — route them to the escalation model when one is configured.
-        let Some(provider) = provider_for("solver:escalated").or_else(|| provider_for("solver")) else { break };
+        let Some(provider) = provider_for("solver:escalated").or_else(|| provider_for("solver"))
+        else {
+            break;
+        };
         let reg = ctx.registry.clone();
         let sys = prompts::solver_system(&ctx.scope);
         let spend = ctx.spend.clone();
@@ -1111,10 +1296,26 @@ pub async fn run_engagement(
         escalation_runs += 1;
         solver_runs += 1;
         let objective_with_state = format!("{objective}\n\n{state_block}");
-        if let Ok(o) = run_agent(provider, &reg, "solver", sys, objective_with_state, ctx.solver_turns, spend, price, ctx.policy.as_deref()).await {
+        if let Ok(o) = run_agent(
+            provider,
+            &reg,
+            "solver",
+            sys,
+            objective_with_state,
+            ctx.solver_turns,
+            spend,
+            price,
+            ctx.policy.as_deref(),
+        )
+        .await
+        {
             let _ = std::fs::write(
                 tdir.join(format!("solver-escalation-{}.jsonl", Uuid::new_v4())),
-                o.transcript.iter().map(|m| serde_json::to_string(m).unwrap_or_default()).collect::<Vec<_>>().join("\n"),
+                o.transcript
+                    .iter()
+                    .map(|m| serde_json::to_string(m).unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
             );
         }
     }
@@ -1152,14 +1353,17 @@ pub async fn run_engagement(
                     if tested.contains(&crate::variant::seen_key(f.class, &surl, &sparam)) {
                         continue;
                     }
-                    variant_objectives.push(crate::variant::variant_objective(&root, f, &surl, &sparam));
+                    variant_objectives
+                        .push(crate::variant::variant_objective(&root, f, &surl, &sparam));
                 }
             }
             for objective in variant_objectives.iter().take(6) {
                 if solver_runs >= ctx.budget.max_agents || ctx.budget.exhausted() {
                     break;
                 }
-                let Some(provider) = provider_for("solver") else { break };
+                let Some(provider) = provider_for("solver") else {
+                    break;
+                };
                 let reg = ctx.registry.clone();
                 let sys = prompts::solver_system(&ctx.scope);
                 let spend = ctx.spend.clone();
@@ -1168,27 +1372,49 @@ pub async fn run_engagement(
                 escalation_runs += 1;
                 variant_runs += 1;
                 solver_runs += 1;
-                if let Ok(o) = run_agent(provider, &reg, "solver", sys, objective.clone(), ctx.solver_turns, spend, price, ctx.policy.as_deref()).await {
+                if let Ok(o) = run_agent(
+                    provider,
+                    &reg,
+                    "solver",
+                    sys,
+                    objective.clone(),
+                    ctx.solver_turns,
+                    spend,
+                    price,
+                    ctx.policy.as_deref(),
+                )
+                .await
+                {
                     let _ = std::fs::write(
                         tdir.join(format!("solver-variant-{}.jsonl", Uuid::new_v4())),
-                        o.transcript.iter().map(|m| serde_json::to_string(m).unwrap_or_default()).collect::<Vec<_>>().join("\n"),
+                        o.transcript
+                            .iter()
+                            .map(|m| serde_json::to_string(m).unwrap_or_default())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
                     );
                 }
             }
         }
     }
-    jlog(&journal, serde_json::json!({
-        "event":"done","solver_runs":solver_runs,"errors":solver_errors,
-        "escalations":escalation_runs,"variant_runs":variant_runs,
-        "rejected":*rejected.lock().unwrap()
-    }));
+    jlog(
+        &journal,
+        serde_json::json!({
+            "event":"done","solver_runs":solver_runs,"errors":solver_errors,
+            "escalations":escalation_runs,"variant_runs":variant_runs,
+            "rejected":*rejected.lock().unwrap()
+        }),
+    );
 
     // Grace window for escalated findings to reach the validators.
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let _ = stop_tx.send(());
     let _ = intake.await;
     let verified = collect.await.unwrap_or_default();
-    if let Err(e) = std::fs::write(ctx.traces_dir.join("pre_escalation_coverage.txt"), state_report) {
+    if let Err(e) = std::fs::write(
+        ctx.traces_dir.join("pre_escalation_coverage.txt"),
+        state_report,
+    ) {
         tracing::warn!(error = %e, "could not save engagement coverage report");
     }
     let rejected = *rejected.lock().unwrap();

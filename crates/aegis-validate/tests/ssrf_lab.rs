@@ -7,7 +7,6 @@ use aegis_validate::validator::Validator;
 use aegis_validate::verdict::Verdict;
 use aegis_validate::{Finding, FindingClass, ProbeClient, Severity, SsrfValidator};
 
-
 /// Environment gate: these are live-lab/integration tests. When the
 /// dependency is absent (CI runner without labs/Chrome) the test skips
 /// instead of failing — a red CI that means "environment", not "code",

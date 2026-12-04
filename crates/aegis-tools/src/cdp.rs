@@ -25,7 +25,10 @@ pub struct Cdp {
 impl Cdp {
     /// Launch headless chrome and attach to the first page target.
     pub async fn launch(chrome: &str) -> Result<Self, String> {
-        let profile_dir = tempfile::Builder::new().prefix("aegis-steer-").tempdir().map_err(|e| e.to_string())?;
+        let profile_dir = tempfile::Builder::new()
+            .prefix("aegis-steer-")
+            .tempdir()
+            .map_err(|e| e.to_string())?;
         let child = tokio::process::Command::new(chrome)
             .args([
                 "--headless=new",
@@ -47,7 +50,11 @@ impl Cdp {
         let deadline = Instant::now() + Duration::from_secs(8);
         let port = loop {
             if let Ok(txt) = std::fs::read_to_string(&port_file) {
-                if let Some(p) = txt.lines().next().and_then(|l| l.trim().parse::<u16>().ok()) {
+                if let Some(p) = txt
+                    .lines()
+                    .next()
+                    .and_then(|l| l.trim().parse::<u16>().ok())
+                {
                     break p;
                 }
             }
@@ -65,11 +72,7 @@ impl Cdp {
             .map_err(|e| e.to_string())?;
         let ws_url = list
             .as_array()
-            .and_then(|a| {
-                a.iter()
-                    .find(|t| t["type"] == "page")
-                    .or_else(|| a.first())
-            })
+            .and_then(|a| a.iter().find(|t| t["type"] == "page").or_else(|| a.first()))
             .and_then(|t| t["webSocketDebuggerUrl"].as_str().map(String::from))
             .ok_or("no CDP page target")?;
 
@@ -124,10 +127,7 @@ impl Cdp {
         // wait for readyState complete (bounded)
         let deadline = Instant::now() + Duration::from_millis(wait_ms.max(1000));
         while Instant::now() < deadline {
-            if let Ok(v) = self
-                .eval("document.readyState")
-                .await
-            {
+            if let Ok(v) = self.eval("document.readyState").await {
                 if v.as_str() == Some("complete") {
                     return Ok(());
                 }
@@ -183,7 +183,7 @@ impl Cdp {
             .map_err(|e| e.to_string())
     }
 
-    pub async fn close(mut self) -> Result<(),String> {
+    pub async fn close(mut self) -> Result<(), String> {
         self.child.kill().await.map_err(|e| e.to_string())?;
         self.profile_dir.close().map_err(|e| e.to_string())
     }

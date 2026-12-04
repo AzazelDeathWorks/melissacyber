@@ -7,10 +7,20 @@ use crate::validator::{send_value, Validator};
 use crate::verdict::Verdict;
 
 const ERROR_SIGS: &[&str] = &[
-    "sql syntax", "mysql_fetch", "ORA-0", "PostgreSQL", "psql: error",
-    "SQLite3::", "sqlite error", "ODBC", "SQLSTATE", "syntax error at or near",
-    "unclosed quotation mark", "quoted string not properly terminated",
-    "Microsoft OLE DB Provider for SQL", "You have an error in your SQL",
+    "sql syntax",
+    "mysql_fetch",
+    "ORA-0",
+    "PostgreSQL",
+    "psql: error",
+    "SQLite3::",
+    "sqlite error",
+    "ODBC",
+    "SQLSTATE",
+    "syntax error at or near",
+    "unclosed quotation mark",
+    "quoted string not properly terminated",
+    "Microsoft OLE DB Provider for SQL",
+    "You have an error in your SQL",
 ];
 
 pub struct SqliValidator {
@@ -56,7 +66,9 @@ impl Validator for SqliValidator {
 
     async fn validate(&self, f: &Finding) -> Verdict {
         let Some((url, param)) = Self::evidence_url(f) else {
-            return Verdict::Rejected { reason: "evidence missing url/param".into() };
+            return Verdict::Rejected {
+                reason: "evidence missing url/param".into(),
+            };
         };
         let send = |val: &str| {
             let probe = self.probe.clone();
@@ -67,7 +79,11 @@ impl Validator for SqliValidator {
 
         let baseline = match send("1").await {
             Ok(r) => r,
-            Err(e) => return Verdict::Rejected { reason: format!("baseline failed: {e}") },
+            Err(e) => {
+                return Verdict::Rejected {
+                    reason: format!("baseline failed: {e}"),
+                }
+            }
         };
 
         // 1. Error-based: quote injection must produce a DB error string.
@@ -131,10 +147,15 @@ impl Validator for SqliValidator {
         // 4. Auth-bypass tautology: classic login bypass — an invalid
         //    credential MUST fail while the tautology MUST flip to
         //    authenticated output (status or success markers).
-        let neg = send(&format!("aegis_invalid_{}", &uuid::Uuid::new_v4().simple().to_string()[..8])).await;
+        let neg = send(&format!(
+            "aegis_invalid_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ))
+        .await;
         let inj = send("' OR '1'='1'-- ").await;
         if let (Ok(neg), Ok(inj)) = (neg, inj) {
-            const SUCCESS: [&str; 6] = ["welcome", "flag{", "dashboard", "logout", "admin", "token"];
+            const SUCCESS: [&str; 6] =
+                ["welcome", "flag{", "dashboard", "logout", "admin", "token"];
             let neg_low = neg.body.to_lowercase();
             let inj_low = inj.body.to_lowercase();
             let status_flip = neg.status >= 400 && (200..300).contains(&inj.status);

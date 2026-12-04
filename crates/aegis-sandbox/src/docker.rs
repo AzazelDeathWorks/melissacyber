@@ -36,7 +36,10 @@ impl DockerBackend {
         let gw = Self::sh(
             "docker",
             &[
-                "network", "inspect", net, "-f",
+                "network",
+                "inspect",
+                net,
+                "-f",
                 "{{range .IPAM.Config}}{{.Gateway}}{{end}}",
             ],
         )
@@ -77,15 +80,26 @@ impl SandboxBackend for DockerBackend {
         // 3. Attack container — all HTTP(S) out via the proxy.
         let proxy_url = format!("http://{}:{}", proxy.ip(), proxy.port());
         let mut args: Vec<String> = vec![
-            "run".into(), "-d".into(), "--name".into(), container.clone(),
-            "--network".into(), net.clone(),
-            "--cap-drop".into(), "ALL".into(),
-            "--security-opt".into(), "no-new-privileges".into(),
-            "--cpus".into(), spec.cpus.to_string(),
-            "--memory".into(), format!("{}m", spec.mem_mb),
-            "-e".into(), format!("HTTP_PROXY={proxy_url}"),
-            "-e".into(), format!("HTTPS_PROXY={proxy_url}"),
-            "-e".into(), "NO_PROXY=localhost,127.0.0.1".into(),
+            "run".into(),
+            "-d".into(),
+            "--name".into(),
+            container.clone(),
+            "--network".into(),
+            net.clone(),
+            "--cap-drop".into(),
+            "ALL".into(),
+            "--security-opt".into(),
+            "no-new-privileges".into(),
+            "--cpus".into(),
+            spec.cpus.to_string(),
+            "--memory".into(),
+            format!("{}m", spec.mem_mb),
+            "-e".into(),
+            format!("HTTP_PROXY={proxy_url}"),
+            "-e".into(),
+            format!("HTTPS_PROXY={proxy_url}"),
+            "-e".into(),
+            "NO_PROXY=localhost,127.0.0.1".into(),
         ];
         // Sandbox tiers: gVisor/Kata isolate via OCI runtime when installed.
         let runtime = match spec.backend {
@@ -100,7 +114,11 @@ impl SandboxBackend for DockerBackend {
             args.extend(["-v".to_string(), m.clone()]);
         }
         args.extend([spec.image.clone(), "sleep".into(), "infinity".into()]);
-        Self::sh("docker", &args.iter().map(|s| s.as_str()).collect::<Vec<_>>()).await?;
+        Self::sh(
+            "docker",
+            &args.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+        )
+        .await?;
 
         info!(%container, %net, "attack sandbox up");
         Ok(SandboxHandle {
@@ -121,10 +139,14 @@ impl SandboxBackend for DockerBackend {
     }
 
     async fn destroy(&self, h: SandboxHandle) -> anyhow::Result<()> {
-        let container=Self::sh("docker", &["rm","-f",&h.id]).await;
-        let suffix=h.id.strip_prefix("aegis-box-").ok_or_else(||anyhow::anyhow!("unexpected sandbox handle"))?;
-        let network=Self::sh("docker",&["network","rm",&format!("aegis-int-{suffix}")]).await;
-        if let (Err(c),Err(n))=(&container,&network) { anyhow::bail!("container cleanup: {c}; network cleanup: {n}"); }
+        let container = Self::sh("docker", &["rm", "-f", &h.id]).await;
+        let suffix =
+            h.id.strip_prefix("aegis-box-")
+                .ok_or_else(|| anyhow::anyhow!("unexpected sandbox handle"))?;
+        let network = Self::sh("docker", &["network", "rm", &format!("aegis-int-{suffix}")]).await;
+        if let (Err(c), Err(n)) = (&container, &network) {
+            anyhow::bail!("container cleanup: {c}; network cleanup: {n}");
+        }
         container?;
         network?;
         Ok(())

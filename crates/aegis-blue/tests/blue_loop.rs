@@ -13,7 +13,9 @@ fn verified_sqli() -> (Finding, Verdict) {
             evidence: json!({"url": "http://t.com/search", "param": "q"}),
             verified: false,
         },
-        Verdict::Verified { reproduction: "GET /search?q=1'".into() },
+        Verdict::Verified {
+            reproduction: "GET /search?q=1'".into(),
+        },
     )
 }
 
@@ -34,9 +36,14 @@ fn blue_loop_writes_detections_and_report() {
     let entries = vec![verified_sqli()];
     let rep = run_blue(&entries, &dir).unwrap();
     assert_eq!(rep.detections.len(), 2, "sigma + suricata per finding");
-    assert!(rep.replays.is_empty(), "no independently recorded event was supplied");
+    assert!(
+        rep.replays.is_empty(),
+        "no independently recorded event was supplied"
+    );
     assert_eq!(rep.patch_advisories.len(), 1);
-    assert!(rep.patch_advisories[0].rationale.contains("prepared statements"));
+    assert!(rep.patch_advisories[0]
+        .rationale
+        .contains("prepared statements"));
     assert!(dir.join("blue_report.json").exists());
     assert!(std::fs::read_dir(dir.join("detections")).unwrap().count() == 2);
 }
@@ -91,7 +98,9 @@ async fn patch_verify_transport_failure_is_inconclusive() {
     finding.evidence = json!({"url": format!("http://{addr}/"), "expect": "fixture-marker"});
     let mut registry = ValidatorRegistry::default();
     registry.register(std::sync::Arc::new(ReplayValidator {
-        probe: ProbeClient::new(None).unwrap().with_allow(Allowlist::new(&["127.0.0.1".into()])),
+        probe: ProbeClient::new(None)
+            .unwrap()
+            .with_allow(Allowlist::new(&["127.0.0.1".into()])),
     }));
 
     let out = verify_patches(&[(finding, verdict)], &registry).await;

@@ -12,17 +12,22 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, serde::Serialize)]
 pub struct BlueReport {
-    #[serde(serialize_with="rule_index")]
+    #[serde(serialize_with = "rule_index")]
     pub detections: Vec<DetectionRule>,
     pub replays: Vec<ReplayResult>,
     pub patch_advisories: Vec<PatchAdvisory>,
 }
 
 // Raw rule files can contain request literals. Public reports only index them.
-fn rule_index<S:serde::Serializer>(rules:&[DetectionRule],serializer:S)->Result<S::Ok,S::Error>{
+fn rule_index<S: serde::Serializer>(
+    rules: &[DetectionRule],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     use serde::ser::SerializeSeq;
-    let mut list=serializer.serialize_seq(Some(rules.len()))?;
-    for rule in rules { list.serialize_element(&serde_json::json!({"id":rule.id,"finding_id":rule.finding_id,"format":rule.format,"attck":rule.attck}))?; }
+    let mut list = serializer.serialize_seq(Some(rules.len()))?;
+    for rule in rules {
+        list.serialize_element(&serde_json::json!({"id":rule.id,"finding_id":rule.finding_id,"format":rule.format,"attck":rule.attck}))?;
+    }
     list.end()
 }
 
@@ -71,7 +76,10 @@ pub fn run_blue(
         std::fs::write(&rule_path, &rule.content)?;
         let suricata = crate::detection::suricata_for(f);
         crate::matcher::Suricata::parse(&suricata.content)?;
-        std::fs::write(det_dir.join(format!("{}.rule", suricata.id)), &suricata.content)?;
+        std::fs::write(
+            det_dir.join(format!("{}.rule", suricata.id)),
+            &suricata.content,
+        )?;
 
         // Findings are not traffic captures. Replay runs on separately recorded events.
         report.detections.push(rule);

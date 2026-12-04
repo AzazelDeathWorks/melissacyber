@@ -8,10 +8,15 @@ use aegis_core::{run_engagement, Budget, EngagementCtx, ProviderFor};
 use aegis_evidence::ArtifactStore;
 use aegis_gateway::{LlmProvider, Message, MockProvider, Role, ToolCall};
 use aegis_kg::KnowledgeGraph;
-use aegis_sandbox::{Allowlist, HostBackend, OobStore, run_oob_server, SandboxBackend, SandboxSpec, BackendKind};
+use aegis_sandbox::{
+    run_oob_server, Allowlist, BackendKind, HostBackend, OobStore, SandboxBackend, SandboxSpec,
+};
 use aegis_scope::{Roe, Scope, Target, TargetKind};
 use aegis_tools::*;
-use aegis_validate::{CmdInjectionValidator, FilePathValidator, ProbeClient, SqliValidator, SsrfValidator, SstiValidator, ValidatorRegistry, Verdict, XssValidator};
+use aegis_validate::{
+    CmdInjectionValidator, FilePathValidator, ProbeClient, SqliValidator, SsrfValidator,
+    SstiValidator, ValidatorRegistry, Verdict, XssValidator,
+};
 use serde_json::json;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -56,7 +61,9 @@ async fn vulnerable_target() -> SocketAddr {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
-            let Ok((mut sock, _)) = listener.accept().await else { break };
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 8192];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
@@ -73,8 +80,15 @@ async fn vulnerable_target() -> SocketAddr {
                 let (status, body): (&str, String) = match route {
                     "/search" => {
                         let q = params.get("q").cloned().unwrap_or_default();
-                        if q.ends_with('\'') && !q.contains("OR") && !q.contains("AND") && !q.contains("SLEEP") {
-                            ("200 OK", "You have an error in your SQL syntax; check the manual".into())
+                        if q.ends_with('\'')
+                            && !q.contains("OR")
+                            && !q.contains("AND")
+                            && !q.contains("SLEEP")
+                        {
+                            (
+                                "200 OK",
+                                "You have an error in your SQL syntax; check the manual".into(),
+                            )
                         } else if q.contains("OR '1'='1") {
                             ("200 OK", "results for 1: row1 row2 row3".into())
                         } else if q.contains("AND '1'='2") {
@@ -112,7 +126,10 @@ async fn vulnerable_target() -> SocketAddr {
                     "/read" => {
                         let f = params.get("f").cloned().unwrap_or_default();
                         if f.contains("etc/passwd") {
-                            ("200 OK", "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon".into())
+                            (
+                                "200 OK",
+                                "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon".into(),
+                            )
                         } else {
                             ("404 Not Found", "not found".into())
                         }
@@ -140,51 +157,49 @@ async fn vulnerable_target() -> SocketAddr {
 }
 
 fn script_discovery(url: String) -> Vec<Message> {
-    vec![
-        Message {
-            role: Role::Assistant,
-            content: "mapping".into(),
-            tool_calls: vec![
-                ToolCall {
-                    id: "d1".into(),
-                    name: "kg_write".into(),
-                    arguments: json!({"kind":"endpoint","label":format!("{url}/search"),
+    vec![Message {
+        role: Role::Assistant,
+        content: "mapping".into(),
+        tool_calls: vec![
+            ToolCall {
+                id: "d1".into(),
+                name: "kg_write".into(),
+                arguments: json!({"kind":"endpoint","label":format!("{url}/search"),
                         "data":{"url":format!("{url}/search"),"params":["q"]}}),
-                },
-                ToolCall {
-                    id: "d2".into(),
-                    name: "kg_write".into(),
-                    arguments: json!({"kind":"endpoint","label":format!("{url}/reflect"),
+            },
+            ToolCall {
+                id: "d2".into(),
+                name: "kg_write".into(),
+                arguments: json!({"kind":"endpoint","label":format!("{url}/reflect"),
                         "data":{"url":format!("{url}/reflect"),"params":["q"]}}),
-                },
-                ToolCall {
-                    id: "d3".into(),
-                    name: "kg_write".into(),
-                    arguments: json!({"kind":"endpoint","label":format!("{url}/fetch"),
+            },
+            ToolCall {
+                id: "d3".into(),
+                name: "kg_write".into(),
+                arguments: json!({"kind":"endpoint","label":format!("{url}/fetch"),
                         "data":{"url":format!("{url}/fetch"),"params":["url"]}}),
-                },
-                ToolCall {
-                    id: "d4".into(),
-                    name: "kg_write".into(),
-                    arguments: json!({"kind":"endpoint","label":format!("{url}/exec"),
+            },
+            ToolCall {
+                id: "d4".into(),
+                name: "kg_write".into(),
+                arguments: json!({"kind":"endpoint","label":format!("{url}/exec"),
                         "data":{"url":format!("{url}/exec"),"params":["c"]}}),
-                },
-                ToolCall {
-                    id: "d5".into(),
-                    name: "kg_write".into(),
-                    arguments: json!({"kind":"endpoint","label":format!("{url}/tpl"),
+            },
+            ToolCall {
+                id: "d5".into(),
+                name: "kg_write".into(),
+                arguments: json!({"kind":"endpoint","label":format!("{url}/tpl"),
                         "data":{"url":format!("{url}/tpl"),"params":["name"]}}),
-                },
-                ToolCall {
-                    id: "d6".into(),
-                    name: "kg_write".into(),
-                    arguments: json!({"kind":"endpoint","label":format!("{url}/read"),
+            },
+            ToolCall {
+                id: "d6".into(),
+                name: "kg_write".into(),
+                arguments: json!({"kind":"endpoint","label":format!("{url}/read"),
                         "data":{"url":format!("{url}/read"),"params":["f"]}}),
-                },
-            ],
-            tool_call_id: None,
-        },
-    ]
+            },
+        ],
+        tool_call_id: None,
+    }]
 }
 
 /// Solver reads its objective (class + endpoint + param) and submits a
@@ -212,7 +227,10 @@ fn solver_decide(messages: &[Message]) -> Message {
         .map(|p| p.split(" (in:").next().unwrap_or(p).to_string())
         .unwrap_or_default();
     // Submit once — after a queued tool result, finish.
-    if messages.iter().any(|m| m.role == Role::Tool && m.content.contains("queued")) {
+    if messages
+        .iter()
+        .any(|m| m.role == Role::Tool && m.content.contains("queued"))
+    {
         return Message {
             role: Role::Assistant,
             content: "submitted; done".into(),
@@ -287,20 +305,31 @@ async fn e2e_mock_engagement_verifies_real_vulns() {
         .unwrap();
 
     let mut registry = ToolRegistry::default();
-    registry.register(Arc::new(TerminalTool { backend: backend.clone(), handle: handle.clone() }));
+    registry.register(Arc::new(TerminalTool {
+        backend: backend.clone(),
+        handle: handle.clone(),
+    }));
     registry.register(Arc::new(HttpTool {
         client: reqwest::Client::new(),
         allow: allow.clone(),
         limiter: None,
         session: Arc::new(Mutex::new(aegis_tools::SessionStore::default())),
     }));
-    registry.register(Arc::new(ScopeCheckTool { allow: allow.clone() }));
-    registry.register(Arc::new(OobTool { store: oob_store.clone(), base_url: oob_base.clone() }));
+    registry.register(Arc::new(ScopeCheckTool {
+        allow: allow.clone(),
+    }));
+    registry.register(Arc::new(OobTool {
+        store: oob_store.clone(),
+        base_url: oob_base.clone(),
+    }));
     registry.register(Arc::new(KgTool { kg: kg.clone() }));
     registry.register(Arc::new(KgQueryTool { kg: kg.clone() }));
     registry.register(Arc::new(ValidatorSubmitTool { tx: findings_tx }));
     registry.register(Arc::new(SpawnAgentTool { tx: spawn_tx }));
-    registry.register(Arc::new(BudgetTool { spend: spend.clone(), max_usd: Some(1.0) }));
+    registry.register(Arc::new(BudgetTool {
+        spend: spend.clone(),
+        max_usd: Some(1.0),
+    }));
     registry.register(Arc::new(ArtifactTool {
         dir: std::env::temp_dir().join("aegis-e2e-artifacts"),
         store: Arc::new(Mutex::new(ArtifactStore::default())),
@@ -308,25 +337,36 @@ async fn e2e_mock_engagement_verifies_real_vulns() {
 
     let mut validators = ValidatorRegistry::default();
     let probe = ProbeClient::new(None).unwrap().with_allow(allow.clone());
-    validators.register(Arc::new(SqliValidator { probe: probe.clone() }));
-    validators.register(Arc::new(XssValidator { probe: probe.clone() }));
+    validators.register(Arc::new(SqliValidator {
+        probe: probe.clone(),
+    }));
+    validators.register(Arc::new(XssValidator {
+        probe: probe.clone(),
+    }));
     validators.register(Arc::new(SsrfValidator {
         probe: probe.clone(),
         oob: oob_store,
         oob_base,
     }));
-    validators.register(Arc::new(CmdInjectionValidator { probe: probe.clone() }));
-    validators.register(Arc::new(SstiValidator { probe: probe.clone() }));
+    validators.register(Arc::new(CmdInjectionValidator {
+        probe: probe.clone(),
+    }));
+    validators.register(Arc::new(SstiValidator {
+        probe: probe.clone(),
+    }));
     validators.register(Arc::new(FilePathValidator { probe }));
 
     let disc_url = target_url.clone();
-    let provider_for: ProviderFor = Arc::new(move |role: &str| match role {
-        "discovery" => Some(Arc::new(MockProvider::scripted(script_discovery(disc_url.clone())))
-            as Arc<dyn LlmProvider>),
-        "solver" => Some(Arc::new(MockProvider::with_decide(Box::new(solver_decide)))
-            as Arc<dyn LlmProvider>),
-        _ => None,
-    });
+    let provider_for: ProviderFor =
+        Arc::new(move |role: &str| match role {
+            "discovery" => Some(
+                Arc::new(MockProvider::scripted(script_discovery(disc_url.clone())))
+                    as Arc<dyn LlmProvider>,
+            ),
+            "solver" => Some(Arc::new(MockProvider::with_decide(Box::new(solver_decide)))
+                as Arc<dyn LlmProvider>),
+            _ => None,
+        });
 
     let scope = Scope {
         targets: vec![Target {
@@ -383,9 +423,16 @@ async fn e2e_mock_engagement_verifies_real_vulns() {
         .collect();
 
     for (f, v) in &result.verified {
-        eprintln!("[result] {:?} {} -> {}", f.class, f.title,
-            match v { Verdict::Verified{reproduction} => format!("VERIFIED {reproduction}"),
-                Verdict::Rejected{reason} => format!("REJ {reason}"), _ => "preview".into() });
+        eprintln!(
+            "[result] {:?} {} -> {}",
+            f.class,
+            f.title,
+            match v {
+                Verdict::Verified { reproduction } => format!("VERIFIED {reproduction}"),
+                Verdict::Rejected { reason } => format!("REJ {reason}"),
+                _ => "preview".into(),
+            }
+        );
     }
     assert_eq!(result.endpoints, 6, "discovery should write 6 endpoints");
     assert_eq!(
@@ -427,7 +474,9 @@ async fn scope_violation_is_blocked_at_tool_layer() {
         limiter: None,
         session: Arc::new(Mutex::new(aegis_tools::SessionStore::default())),
     };
-    let out = tool.call(json!({"method":"GET","url":"http://evil.example.com/"})).await;
+    let out = tool
+        .call(json!({"method":"GET","url":"http://evil.example.com/"}))
+        .await;
     assert!(out.is_err(), "out-of-scope host must be refused");
 }
 
@@ -437,6 +486,8 @@ async fn artifact_store_rejects_path_traversal() {
         dir: std::env::temp_dir().join("aegis-art-test"),
         store: Arc::new(Mutex::new(ArtifactStore::default())),
     };
-    let out = tool.call(json!({"name":"../escape.txt","content":"x"})).await;
+    let out = tool
+        .call(json!({"name":"../escape.txt","content":"x"}))
+        .await;
     assert!(out.is_err());
 }

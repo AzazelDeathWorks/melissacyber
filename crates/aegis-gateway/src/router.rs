@@ -134,8 +134,7 @@ impl ModelRouter {
 
     /// (usd per 1M input, per 1M output) for a role, if configured.
     pub fn price_for(&self, role: &str) -> Option<(f64, f64)> {
-        self.resolve(role)
-            .and_then(|a| a.cost_in.zip(a.cost_out))
+        self.resolve(role).and_then(|a| a.cost_in.zip(a.cost_out))
     }
 
     pub fn resolve(&self, role: &str) -> Option<&RoleAssignment> {
@@ -145,10 +144,7 @@ impl ModelRouter {
     }
 
     /// Instantiate the provider chain for a role (primary + fallbacks).
-    pub fn provider_for(
-        &self,
-        role: &str,
-    ) -> Result<Vec<Arc<dyn LlmProvider>>, ProviderError> {
+    pub fn provider_for(&self, role: &str) -> Result<Vec<Arc<dyn LlmProvider>>, ProviderError> {
         let ra = self
             .resolve(role)
             .ok_or_else(|| ProviderError::NotConfigured(role.into()))?;

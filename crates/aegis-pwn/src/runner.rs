@@ -40,7 +40,9 @@ pub fn collect_crashes(dir: &Path) -> Vec<FuzzCrash> {
     let mut stack = vec![dir.to_path_buf()];
     let mut budget = 512; // artifact count cap — a pathological campaign must not OOM the report
     while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
         for e in rd.flatten() {
             if budget == 0 {
                 break;
@@ -101,12 +103,7 @@ pub async fn cargo_fuzz_run(
         ])
         .current_dir(project)
         .output();
-    let out = match tokio::time::timeout(
-        std::time::Duration::from_secs(seconds + 30),
-        run,
-    )
-    .await
-    {
+    let out = match tokio::time::timeout(std::time::Duration::from_secs(seconds + 30), run).await {
         Ok(Ok(o)) => o,
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
             anyhow::bail!("cargo-fuzz not installed — install with `cargo install cargo-fuzz`");

@@ -23,9 +23,16 @@ impl Redirect {
     pub fn forward_header(&self, name: &str) -> bool {
         self.explicit_headers
             && (self.body_headers
-                || !["content-length", "content-type", "content-encoding", "transfer-encoding", "trailer", "expect"]
-                    .iter()
-                    .any(|h| name.eq_ignore_ascii_case(h)))
+                || ![
+                    "content-length",
+                    "content-type",
+                    "content-encoding",
+                    "transfer-encoding",
+                    "trailer",
+                    "expect",
+                ]
+                .iter()
+                .any(|h| name.eq_ignore_ascii_case(h)))
     }
 
     pub fn stored_cookie<'a>(&self, url: &Url, session: &'a SessionStore) -> Option<&'a str> {
@@ -81,19 +88,34 @@ mod tests {
     fn stored_cookie_never_crosses_an_origin_boundary() {
         let start = Url::parse("https://example.com/").unwrap();
         let mut session = SessionStore::default();
-        session.cookies.insert("example.com".into(), "session=fixture".into());
-        session.cookies.insert("other.example".into(), "other=fixture".into());
+        session
+            .cookies
+            .insert("example.com".into(), "session=fixture".into());
+        session
+            .cookies
+            .insert("other.example".into(), "other=fixture".into());
         for location in [
             "http://example.com/",
             "https://example.com:8443/",
             "https://other.example/",
         ] {
             let mut redirect = Redirect::new("GET");
-            let same = redirect.next(302, &start, Some("/same"), &mut None).unwrap().unwrap();
-            assert_eq!(redirect.stored_cookie(&same, &session), Some("session=fixture"));
-            let next = redirect.next(302, &same, Some(location), &mut None).unwrap().unwrap();
+            let same = redirect
+                .next(302, &start, Some("/same"), &mut None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                redirect.stored_cookie(&same, &session),
+                Some("session=fixture")
+            );
+            let next = redirect
+                .next(302, &same, Some(location), &mut None)
+                .unwrap()
+                .unwrap();
             assert_eq!(redirect.stored_cookie(&next, &session), None);
-            redirect.next(302, &next, Some(start.as_str()), &mut None).unwrap();
+            redirect
+                .next(302, &next, Some(start.as_str()), &mut None)
+                .unwrap();
             assert_eq!(redirect.stored_cookie(&start, &session), None);
         }
     }
@@ -104,14 +126,23 @@ mod tests {
         let mut redirect = Redirect::new("GET");
         let mut body = Some("private fixture".into());
         assert!(redirect.forward_header("Authorization"));
-        let next = redirect.next(307, &start, Some("https://evil.com/"), &mut body)
-            .unwrap().unwrap();
+        let next = redirect
+            .next(307, &start, Some("https://evil.com/"), &mut body)
+            .unwrap()
+            .unwrap();
         assert_eq!(next.host_str(), Some("evil.com"));
         assert!(body.is_none());
-        for header in ["Authorization", "Cookie", "Proxy-Authorization", "X-API-Key"] {
+        for header in [
+            "Authorization",
+            "Cookie",
+            "Proxy-Authorization",
+            "X-API-Key",
+        ] {
             assert!(!redirect.forward_header(header));
         }
-        redirect.next(302, &next, Some(start.as_str()), &mut body).unwrap();
+        redirect
+            .next(302, &next, Some(start.as_str()), &mut body)
+            .unwrap();
         assert!(!redirect.forward_header("Authorization"));
     }
 
@@ -120,8 +151,12 @@ mod tests {
         let start = Url::parse("https://example.com/").unwrap();
         let mut redirect = Redirect::new("POST");
         let mut body = Some("fixture".into());
-        assert!(redirect.next(307, &start, Some("/next"), &mut body).is_err());
-        redirect.next(303, &start, Some("/next"), &mut body).unwrap();
+        assert!(redirect
+            .next(307, &start, Some("/next"), &mut body)
+            .is_err());
+        redirect
+            .next(303, &start, Some("/next"), &mut body)
+            .unwrap();
         assert_eq!(redirect.method(), Method::GET);
         assert!(body.is_none());
         assert!(!redirect.forward_header("Content-Length"));

@@ -34,16 +34,28 @@ impl Validator for CorsValidator {
     }
     async fn validate(&self, f: &Finding) -> Verdict {
         let Some(url) = evidence_url(f) else {
-            return Verdict::Rejected { reason: "evidence missing url".into() };
+            return Verdict::Rejected {
+                reason: "evidence missing url".into(),
+            };
         };
         let evil = "https://aegis-evil.example";
         let r = match self
             .probe
-            .send("GET", &url, &HashMap::new(), &[("origin".into(), evil.into())], None)
+            .send(
+                "GET",
+                &url,
+                &HashMap::new(),
+                &[("origin".into(), evil.into())],
+                None,
+            )
             .await
         {
             Ok(r) => r,
-            Err(e) => return Verdict::Rejected { reason: format!("probe failed: {e}") },
+            Err(e) => {
+                return Verdict::Rejected {
+                    reason: format!("probe failed: {e}"),
+                }
+            }
         };
         let acao = hdr(&r.headers, "access-control-allow-origin").unwrap_or_default();
         let acac = hdr(&r.headers, "access-control-allow-credentials")
@@ -121,7 +133,9 @@ impl Validator for JwtValidator {
     }
     async fn validate(&self, f: &Finding) -> Verdict {
         let Some(url) = evidence_url(f) else {
-            return Verdict::Rejected { reason: "evidence missing url".into() };
+            return Verdict::Rejected {
+                reason: "evidence missing url".into(),
+            };
         };
         // Find a bearer token in evidence headers.
         let headers = crate::validator::evidence_headers(f);
@@ -135,7 +149,9 @@ impl Validator for JwtValidator {
         let token = hv[7..].trim();
         let parts: Vec<&str> = token.split('.').collect();
         if parts.len() < 2 {
-            return Verdict::Rejected { reason: "not a JWT shape".into() };
+            return Verdict::Rejected {
+                reason: "not a JWT shape".into(),
+            };
         }
         // alg=none token: same payload, header {"alg":"none"}.
         let none_tok = format!(
@@ -163,10 +179,14 @@ impl Validator for JwtValidator {
             .send("GET", &url, &HashMap::new(), &hdr_for(&none_tok), None)
             .await;
         let Ok(g) = g else {
-            return Verdict::Rejected { reason: "control probe failed".into() };
+            return Verdict::Rejected {
+                reason: "control probe failed".into(),
+            };
         };
         let Ok(n) = n else {
-            return Verdict::Rejected { reason: "alg-none probe failed".into() };
+            return Verdict::Rejected {
+                reason: "alg-none probe failed".into(),
+            };
         };
         let garbage_rejected = g.status >= 400;
         let none_accepted = (200..300).contains(&n.status);
@@ -181,7 +201,10 @@ impl Validator for JwtValidator {
         // decode sanity: warn if token wasn't even parseable
         let _ = b64url_decode(parts[1]);
         Verdict::Rejected {
-            reason: format!("alg-none status {} / garbage status {} — signature likely enforced", n.status, g.status),
+            reason: format!(
+                "alg-none status {} / garbage status {} — signature likely enforced",
+                n.status, g.status
+            ),
         }
     }
 }
@@ -199,18 +222,26 @@ impl Validator for XxeValidator {
     }
     async fn validate(&self, f: &Finding) -> Verdict {
         let Some(url) = evidence_url(f) else {
-            return Verdict::Rejected { reason: "evidence missing url".into() };
+            return Verdict::Rejected {
+                reason: "evidence missing url".into(),
+            };
         };
         let headers = crate::validator::evidence_headers(f);
         let mut hdrs = headers;
-        if !hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
+        if !hdrs
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        {
             hdrs.push(("content-type".into(), "application/xml".into()));
         }
         for entity in ["file:///etc/passwd", "file:///c:/windows/win.ini"] {
             let body = format!(
                 r#"<?xml version="1.0"?><!DOCTYPE r [<!ENTITY xxe SYSTEM "{entity}">]><r>&xxe;</r>"#
             );
-            let r = self.probe.send("POST", &url, &HashMap::new(), &hdrs, Some(body)).await;
+            let r = self
+                .probe
+                .send("POST", &url, &HashMap::new(), &hdrs, Some(body))
+                .await;
             if let Ok(r) = r {
                 for sig in ["root:x:", "root:*:", "[boot loader]", "[extensions]"] {
                     if r.body.contains(sig) {
@@ -223,7 +254,9 @@ impl Validator for XxeValidator {
                 }
             }
         }
-        Verdict::Rejected { reason: "no entity expansion observed".into() }
+        Verdict::Rejected {
+            reason: "no entity expansion observed".into(),
+        }
     }
 }
 
@@ -234,19 +267,40 @@ pub struct InfoDisclosureValidator {
 }
 
 const SECRET_SIGS: &[&str] = &[
-    "-----BEGIN", "AKIA", "flag{", "xpl_", "sk-", "ghp_", "PRIVATE KEY",
-    "DB_PASSWORD", "SECRET_KEY", "api_key\"", "apiKey\":", "password\"",
-    "passwd", "BEGIN RSA", "BEGIN OPENSSH",
+    "-----BEGIN",
+    "AKIA",
+    "flag{",
+    "xpl_",
+    "sk-",
+    "ghp_",
+    "PRIVATE KEY",
+    "DB_PASSWORD",
+    "SECRET_KEY",
+    "api_key\"",
+    "apiKey\":",
+    "password\"",
+    "passwd",
+    "BEGIN RSA",
+    "BEGIN OPENSSH",
 ];
 
 // Verbose-error / stack-trace signatures: an error page that leaks these
 // is a disclosure finding even on 4xx/5xx (framework internals, file
 // paths, SQL engine names are the leak itself).
 const ERROR_SIGS: &[&str] = &[
-    "Traceback (most recent call last)", "node_modules/",
-    "SequelizeDatabaseError", "SqliteError", "NullPointerException",
-    "java.lang.", ".py\", line", "at org.", "at com.", "at Module._compile",
-    "\"stack\":", "Microsoft.AspNetCore", "System.IO.",
+    "Traceback (most recent call last)",
+    "node_modules/",
+    "SequelizeDatabaseError",
+    "SqliteError",
+    "NullPointerException",
+    "java.lang.",
+    ".py\", line",
+    "at org.",
+    "at com.",
+    "at Module._compile",
+    "\"stack\":",
+    "Microsoft.AspNetCore",
+    "System.IO.",
 ];
 
 #[async_trait::async_trait]
@@ -256,19 +310,29 @@ impl Validator for InfoDisclosureValidator {
     }
     async fn validate(&self, f: &Finding) -> Verdict {
         let Some(url) = evidence_url(f) else {
-            return Verdict::Rejected { reason: "evidence missing url".into() };
+            return Verdict::Rejected {
+                reason: "evidence missing url".into(),
+            };
         };
         let headers = crate::validator::evidence_headers(f);
-        let r = self.probe.send("GET", &url, &HashMap::new(), &headers, None).await;
+        let r = self
+            .probe
+            .send("GET", &url, &HashMap::new(), &headers, None)
+            .await;
         let Ok(r) = r else {
-            return Verdict::Rejected { reason: "probe failed".into() };
+            return Verdict::Rejected {
+                reason: "probe failed".into(),
+            };
         };
         // Verbose-error disclosure is a finding at ANY status — the 500
         // page leaking a stack trace is the vuln, not a failed request.
         for sig in ERROR_SIGS {
             if r.body.contains(*sig) {
                 return Verdict::Verified {
-                    reproduction: format!("GET {url} -> verbose error signature '{sig}' leaked (status {})", r.status),
+                    reproduction: format!(
+                        "GET {url} -> verbose error signature '{sig}' leaked (status {})",
+                        r.status
+                    ),
                 };
             }
         }
@@ -291,8 +355,7 @@ impl Validator for InfoDisclosureValidator {
         // Claimed markers first — evidence expect/marker, then mined
         // candidates from what the solver observed (headers count too:
         // banner disclosures are header, not body, evidence).
-        let mut cands: Vec<String> = f
-            .evidence["expect"]
+        let mut cands: Vec<String> = f.evidence["expect"]
             .as_str()
             .or_else(|| f.evidence["marker"].as_str())
             .map(|m| vec![m.to_string()])
@@ -301,7 +364,10 @@ impl Validator for InfoDisclosureValidator {
         for m in &cands {
             if r.body.contains(m.as_str()) || hdr_text.contains(m.as_str()) {
                 return Verdict::Verified {
-                    reproduction: format!("GET {url} -> sensitive marker '{m}' present (status {})", r.status),
+                    reproduction: format!(
+                        "GET {url} -> sensitive marker '{m}' present (status {})",
+                        r.status
+                    ),
                 };
             }
         }
@@ -309,7 +375,10 @@ impl Validator for InfoDisclosureValidator {
         for sig in SECRET_SIGS {
             if r.body.contains(*sig) || hdr_text.contains(*sig) {
                 return Verdict::Verified {
-                    reproduction: format!("GET {url} -> secret signature '{sig}' exposed (status {})", r.status),
+                    reproduction: format!(
+                        "GET {url} -> secret signature '{sig}' exposed (status {})",
+                        r.status
+                    ),
                 };
             }
         }
@@ -324,6 +393,8 @@ impl Validator for InfoDisclosureValidator {
                 reason: format!("status {} / body too small", r.status),
             };
         }
-        Verdict::Rejected { reason: "no secret signature in response".into() }
+        Verdict::Rejected {
+            reason: "no secret signature in response".into(),
+        }
     }
 }

@@ -36,19 +36,39 @@ impl Default for Roe {
 
 impl Roe {
     /// Evaluate attestation and an optional inclusive UTC time window.
-    pub fn require_authorization(&self, unix_seconds:u64) -> anyhow::Result<()> {
-        anyhow::ensure!(self.authorization_statement.as_ref().is_some_and(|s| !s.trim().is_empty()), "scope has no authorization statement");
-        if let Some((start,end)) = &self.window_utc {
-            fn minute(s:&str) -> anyhow::Result<u64> {
+    pub fn require_authorization(&self, unix_seconds: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.authorization_statement
+                .as_ref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "scope has no authorization statement"
+        );
+        if let Some((start, end)) = &self.window_utc {
+            fn minute(s: &str) -> anyhow::Result<u64> {
                 let b = s.as_bytes();
-                anyhow::ensure!(b.len()==5 && b[2]==b':' && b.iter().enumerate().all(|(i,b)| i==2 || b.is_ascii_digit()),"invalid UTC window");
-                let h:u64 = s[..2].parse()?; let m:u64 = s[3..].parse()?;
-                anyhow::ensure!(h<24 && m<60,"invalid UTC window");
-                Ok(h*60+m)
+                anyhow::ensure!(
+                    b.len() == 5
+                        && b[2] == b':'
+                        && b.iter()
+                            .enumerate()
+                            .all(|(i, b)| i == 2 || b.is_ascii_digit()),
+                    "invalid UTC window"
+                );
+                let h: u64 = s[..2].parse()?;
+                let m: u64 = s[3..].parse()?;
+                anyhow::ensure!(h < 24 && m < 60, "invalid UTC window");
+                Ok(h * 60 + m)
             }
-            let (start,end)=(minute(start)?,minute(end)?);
-            let now = unix_seconds/60%1440;
-            anyhow::ensure!(if start<=end { (start..=end).contains(&now) } else { now>=start || now<=end }, "outside authorized UTC window");
+            let (start, end) = (minute(start)?, minute(end)?);
+            let now = unix_seconds / 60 % 1440;
+            anyhow::ensure!(
+                if start <= end {
+                    (start..=end).contains(&now)
+                } else {
+                    now >= start || now <= end
+                },
+                "outside authorized UTC window"
+            );
         }
         Ok(())
     }

@@ -9,18 +9,18 @@
 pub mod backend;
 pub mod docker;
 pub mod egress;
-pub mod oob;
 pub mod host;
 pub mod network;
+pub mod oob;
 pub mod rate;
 pub mod redirect;
 pub mod session;
 
 pub use backend::{BackendKind, SandboxBackend, SandboxHandle, SandboxSpec};
 pub use docker::DockerBackend;
-pub use host::HostBackend;
 pub use egress::{Allowlist, EgressProxy};
-pub use oob::{run_oob_dns, run_oob_server, OobHit, OobStore};
+pub use host::HostBackend;
 pub use network::EgressPolicy;
+pub use oob::{run_oob_dns, run_oob_server, OobHit, OobStore};
 pub use rate::RateLimiter;
 pub use session::SessionStore;

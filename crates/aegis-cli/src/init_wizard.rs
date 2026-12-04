@@ -13,11 +13,16 @@ fn prompt(label: &str, default: &str) -> String {
         return default.into();
     }
     let line = line.trim();
-    if line.is_empty() { default.into() } else { line.into() }
+    if line.is_empty() {
+        default.into()
+    } else {
+        line.into()
+    }
 }
 
 pub async fn run(target: Option<String>, out: Option<PathBuf>) -> anyhow::Result<()> {
-    let target = target.unwrap_or_else(|| prompt("Target (url | repo path | cidr)", "http://localhost:3000"));
+    let target = target
+        .unwrap_or_else(|| prompt("Target (url | repo path | cidr)", "http://localhost:3000"));
 
     let kind = if target.starts_with("http") {
         TargetKind::WebApp
@@ -55,7 +60,11 @@ pub async fn run(target: Option<String>, out: Option<PathBuf>) -> anyhow::Result
     );
 
     let scope = Scope {
-        targets: vec![Target { kind, value: target, workspace_path }],
+        targets: vec![Target {
+            kind,
+            value: target,
+            workspace_path,
+        }],
         egress_allow: egress,
         roe: Roe {
             authorization_statement: Some(authz),
@@ -70,6 +79,10 @@ pub async fn run(target: Option<String>, out: Option<PathBuf>) -> anyhow::Result
 
     let out = out.unwrap_or_else(|| PathBuf::from("scope.yaml"));
     std::fs::write(&out, serde_yaml::to_string(&scope)?)?;
-    println!("wrote {} — review it, then: aegis run --scope {}", out.display(), out.display());
+    println!(
+        "wrote {} — review it, then: aegis run --scope {}",
+        out.display(),
+        out.display()
+    );
     Ok(())
 }

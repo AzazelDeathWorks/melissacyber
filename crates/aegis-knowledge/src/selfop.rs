@@ -50,7 +50,9 @@ pub fn default_path() -> PathBuf {
 
 pub fn trajectory_path() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    Path::new(&home).join(".aegis").join("rlvr_trajectories.jsonl")
+    Path::new(&home)
+        .join(".aegis")
+        .join("rlvr_trajectories.jsonl")
 }
 
 /// Shaped verifiable reward. `severity_weight` in [0,1] — critical findings
@@ -151,7 +153,9 @@ impl SelfOp {
                 (v.rewards as f64 / v.trials as f64)
                     + Self::UCB_C * (ln_total / v.trials as f64).sqrt()
             };
-            ucb(a).partial_cmp(&ucb(b)).unwrap_or(std::cmp::Ordering::Equal)
+            ucb(a)
+                .partial_cmp(&ucb(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
         })
     }
 
@@ -164,9 +168,7 @@ impl SelfOp {
             return None;
         }
         let arms = self.contexts.get(ctx);
-        let total: u32 = arms
-            .map(|a| a.iter().map(|s| s.trials).sum())
-            .unwrap_or(0);
+        let total: u32 = arms.map(|a| a.iter().map(|s| s.trials).sum()).unwrap_or(0);
         let ln_total = ((total.max(1)) as f64).ln();
         let stat_for = |id: &str| -> (u32, f64) {
             arms.and_then(|a| a.iter().find(|s| s.id == id))
@@ -179,10 +181,11 @@ impl SelfOp {
                 if trials == 0 {
                     return f64::INFINITY;
                 }
-                (reward / trials as f64)
-                    + Self::UCB_C * (ln_total / trials as f64).sqrt()
+                (reward / trials as f64) + Self::UCB_C * (ln_total / trials as f64).sqrt()
             };
-            ucb(a).partial_cmp(&ucb(b)).unwrap_or(std::cmp::Ordering::Equal)
+            ucb(a)
+                .partial_cmp(&ucb(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
         })?;
         Some((best.id.clone(), best.hint.clone()))
     }
@@ -261,14 +264,11 @@ impl SelfOp {
         ctxs.sort();
         for ctx in ctxs {
             let stats = &self.contexts[ctx];
-            let best = stats
-                .iter()
-                .filter(|s| s.trials > 0)
-                .max_by(|a, b| {
-                    let ma = a.reward_sum / a.trials as f64;
-                    let mb = b.reward_sum / b.trials as f64;
-                    ma.partial_cmp(&mb).unwrap_or(std::cmp::Ordering::Equal)
-                });
+            let best = stats.iter().filter(|s| s.trials > 0).max_by(|a, b| {
+                let ma = a.reward_sum / a.trials as f64;
+                let mb = b.reward_sum / b.trials as f64;
+                ma.partial_cmp(&mb).unwrap_or(std::cmp::Ordering::Equal)
+            });
             out.push_str(&format!("## {ctx}\n"));
             if let Some(b) = best {
                 out.push_str(&format!(
@@ -368,7 +368,12 @@ mod tests {
         for _ in 0..8 {
             sop.record_ctx("xss", "blind-channels", 2.0);
         }
-        assert!(sop.contexts.get("xss").unwrap().iter().all(|s| s.id != "systematic"));
+        assert!(sop
+            .contexts
+            .get("xss")
+            .unwrap()
+            .iter()
+            .all(|s| s.id != "systematic"));
     }
 
     #[test]

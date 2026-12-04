@@ -18,8 +18,12 @@ fn empty_allowlist_denies_all() {
 #[tokio::test]
 async fn oob_records_and_returns_hits() {
     let store = OobStore::default();
-    let addr = run_oob_server("127.0.0.1:0".parse().unwrap(), store.clone()).await.unwrap();
-    reqwest::get(format!("http://{addr}/tok123/cb")).await.unwrap();
+    let addr = run_oob_server("127.0.0.1:0".parse().unwrap(), store.clone())
+        .await
+        .unwrap();
+    reqwest::get(format!("http://{addr}/tok123/cb"))
+        .await
+        .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     let hits = store.hits_for("tok123");
     assert_eq!(hits.len(), 1);

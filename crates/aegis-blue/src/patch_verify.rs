@@ -62,7 +62,10 @@ pub async fn verify_patches(
                 PatchStatus::Inconclusive,
                 format!("no reliable retest exchange; check target health: {reason}"),
             ),
-            other => (PatchStatus::Inconclusive, format!("inconclusive retest: {other:?}")),
+            other => (
+                PatchStatus::Inconclusive,
+                format!("inconclusive retest: {other:?}"),
+            ),
         };
         out.push(PatchVerification {
             finding_id: f.id,

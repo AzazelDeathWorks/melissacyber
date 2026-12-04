@@ -99,7 +99,7 @@ enum Cmd {
         #[arg(long)]
         mcp: bool,
         /// Durable controller for offline evidence verification jobs.
-        #[arg(long,conflicts_with="mcp",requires="token")]
+        #[arg(long, conflicts_with = "mcp", requires = "token")]
         evidence_queue: Option<PathBuf>,
         #[arg(long, default_value_t = 7420)]
         port: u16,
@@ -115,9 +115,9 @@ enum Cmd {
         /// Controller base URL. Set AEGIS_CONTROLLER_TOKEN for bearer authentication.
         #[arg(long)]
         controller: Option<String>,
-        #[arg(long,requires="scope")]
+        #[arg(long, requires = "scope")]
         evidence_dir: Option<PathBuf>,
-        #[arg(long,requires="evidence_dir")]
+        #[arg(long, requires = "evidence_dir")]
         scope: Option<PathBuf>,
     },
     /// Run a benchmark suite (AutoPenBench / CVE-Bench / Cybench adapters).
@@ -129,9 +129,9 @@ enum Cmd {
     },
     /// Evaluate a local detection rule against a verified bundle or JSONL events.
     Replay {
-        #[arg(long, required_unless_present="events", conflicts_with="events")]
+        #[arg(long, required_unless_present = "events", conflicts_with = "events")]
         engagement: Option<PathBuf>,
-        #[arg(long, required_unless_present="engagement")]
+        #[arg(long, required_unless_present = "engagement")]
         events: Option<PathBuf>,
         #[arg(long)]
         rule: PathBuf,
@@ -181,17 +181,24 @@ enum Cmd {
 enum PackCmd {
     List,
     /// Install a pack from a git URL or local directory into packs/.
-    Install { source: String },
-    New { name: String },
+    Install {
+        source: String,
+    },
+    New {
+        name: String,
+    },
     /// Remove an installed pack.
-    Remove { name: String },
+    Remove {
+        name: String,
+    },
     /// Import a MITRE Atomic Red Team YAML as a purple playbook.
-    ImportAtomic { file: std::path::PathBuf },
+    ImportAtomic {
+        file: std::path::PathBuf,
+    },
 }
 
-
 fn main() -> anyhow::Result<()> {
-    if std::env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("__verify_snapshot")) {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__verify_snapshot")) {
         return aegis_cli::evidence_worker::verify_in_child();
     }
     run_cli()
@@ -201,8 +208,7 @@ fn main() -> anyhow::Result<()> {
 async fn run_cli() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
 
@@ -212,18 +218,34 @@ async fn run_cli() -> anyhow::Result<()> {
         Cmd::Gate { dir, id, deny } => {
             let decision = if deny { "deny" } else { "approve" };
             use std::io::Write;
-            let id=uuid::Uuid::parse_str(&id)?;
-            anyhow::ensure!(dir.join(format!("pending-{id}.json")).is_file(),"unknown approval request");
-            let mut f=std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(format!("{id}.decision")))?;
+            let id = uuid::Uuid::parse_str(&id)?;
+            anyhow::ensure!(
+                dir.join(format!("pending-{id}.json")).is_file(),
+                "unknown approval request"
+            );
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dir.join(format!("{id}.decision")))?;
             f.write_all(decision.as_bytes())?;
             println!("{decision}: {id}");
         }
         Cmd::VerifyEvidence { dir } => {
             let observation = aegis_evidence::bundle::verify(&dir)?;
-            println!("verified evidence for engagement {}", observation.engagement_id);
+            println!(
+                "verified evidence for engagement {}",
+                observation.engagement_id
+            );
         }
-        Cmd::Run { case: Some(_), scope, artifacts_dir, timeout_secs, .. } => {
-            let out=artifacts_dir.ok_or_else(|| anyhow::anyhow!("--case requires --artifacts-dir"))?;
+        Cmd::Run {
+            case: Some(_),
+            scope,
+            artifacts_dir,
+            timeout_secs,
+            ..
+        } => {
+            let out =
+                artifacts_dir.ok_or_else(|| anyhow::anyhow!("--case requires --artifacts-dir"))?;
             aegis_cli::header_case::run(&scope, &out, timeout_secs).await?;
         }
         Cmd::Run {
@@ -264,36 +286,68 @@ async fn run_cli() -> anyhow::Result<()> {
             .await?
         }
         Cmd::Copilot { scope } => {
-            anyhow::bail!("interactive copilot is unavailable for {}",scope.display());
+            anyhow::bail!("interactive copilot is unavailable for {}", scope.display());
         }
-        Cmd::Serve {evidence_queue:Some(path),port,bind,token,..} => {
-            let addr=std::net::SocketAddr::new(bind.parse()?,port);
-            anyhow::ensure!(addr.ip().is_loopback(),"evidence queue must bind to loopback");
-            let queue=aegis_mcp::evidence_queue::EvidenceQueue::open(&path)?;
-            aegis_mcp::server::serve_evidence(std::sync::Arc::new(queue),addr,token.expect("required by clap")).await?;
+        Cmd::Serve {
+            evidence_queue: Some(path),
+            port,
+            bind,
+            token,
+            ..
+        } => {
+            let addr = std::net::SocketAddr::new(bind.parse()?, port);
+            anyhow::ensure!(
+                addr.ip().is_loopback(),
+                "evidence queue must bind to loopback"
+            );
+            let queue = aegis_mcp::evidence_queue::EvidenceQueue::open(&path)?;
+            aegis_mcp::server::serve_evidence(
+                std::sync::Arc::new(queue),
+                addr,
+                token.expect("required by clap"),
+            )
+            .await?;
         }
-        Cmd::Serve { evidence_queue:None, mcp, port, bind, token } => {
-            run_pipeline::serve(port, mcp, &bind, token).await?
-        }
-        Cmd::Worker { controller, evidence_dir, scope } => {
-            let permit = evidence_dir.zip(scope).map(|(dir,scope)| aegis_cli::evidence_worker::Permit::load(&dir,&scope)).transpose()?;
-            run_pipeline::worker_with_permit(controller,permit).await?
+        Cmd::Serve {
+            evidence_queue: None,
+            mcp,
+            port,
+            bind,
+            token,
+        } => run_pipeline::serve(port, mcp, &bind, token).await?,
+        Cmd::Worker {
+            controller,
+            evidence_dir,
+            scope,
+        } => {
+            let permit = evidence_dir
+                .zip(scope)
+                .map(|(dir, scope)| aegis_cli::evidence_worker::Permit::load(&dir, &scope))
+                .transpose()?;
+            run_pipeline::worker_with_permit(controller, permit).await?
         }
         Cmd::Bench { suite, limit } => {
             anyhow::bail!("unsupported benchmark suite {suite} (limit {limit:?}); the offline fixture harness is scripts/wave_c.py");
         }
-        Cmd::Replay { engagement, events, rule } => {
-            use aegis_blue::matcher::{CompiledRule, WebEvent, read_input};
+        Cmd::Replay {
+            engagement,
+            events,
+            rule,
+        } => {
+            use aegis_blue::matcher::{read_input, CompiledRule, WebEvent};
             let compiled = CompiledRule::from_file(&rule)?;
             let events = if let Some(dir) = engagement {
                 vec![aegis_evidence::bundle::verify(&dir)?.event]
             } else {
-                let data = read_input(&events.expect("clap requires an input"), 4*1024*1024)?;
-                std::str::from_utf8(&data)?.lines().map(serde_json::from_str::<WebEvent>).collect::<Result<Vec<_>,_>>()?
+                let data = read_input(&events.expect("clap requires an input"), 4 * 1024 * 1024)?;
+                std::str::from_utf8(&data)?
+                    .lines()
+                    .map(serde_json::from_str::<WebEvent>)
+                    .collect::<Result<Vec<_>, _>>()?
             };
-            anyhow::ensure!(!events.is_empty(),"empty replay dataset");
+            anyhow::ensure!(!events.is_empty(), "empty replay dataset");
             for event in &events {
-                println!("{}",serde_json::to_string(&compiled.evaluate(event)?)?);
+                println!("{}", serde_json::to_string(&compiled.evaluate(event)?)?);
             }
         }
         Cmd::Report { engagement, format } => {
@@ -308,7 +362,11 @@ async fn run_cli() -> anyhow::Result<()> {
                 let doc = atomic::import_atomic_yaml(&std::fs::read_to_string(&file)?)?;
                 let out = file.with_extension("playbook.json");
                 std::fs::write(&out, serde_json::to_string_pretty(&doc)?)?;
-                println!("imported {} step(s) -> {}", doc["steps"].as_array().map(|s| s.len()).unwrap_or(0), out.display());
+                println!(
+                    "imported {} step(s) -> {}",
+                    doc["steps"].as_array().map(|s| s.len()).unwrap_or(0),
+                    out.display()
+                );
             }
         },
         Cmd::Arena { rounds, target } => run_pipeline::arena(rounds, target).await?,
@@ -331,7 +389,8 @@ async fn run_cli() -> anyhow::Result<()> {
             }
         }
         Cmd::Policy => {
-            let sop = aegis_knowledge::selfop::SelfOp::load(&aegis_knowledge::selfop::default_path());
+            let sop =
+                aegis_knowledge::selfop::SelfOp::load(&aegis_knowledge::selfop::default_path());
             print!("{}", sop.policy_report());
         }
         Cmd::Watch { repo } => {

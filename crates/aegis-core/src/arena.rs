@@ -60,9 +60,11 @@ pub fn rule_from_attack(round: u32, attack: &str) -> String {
     let mut lines = vec![
         format!("title: arena-learned-round-{round}"),
         "logsource:
-  category: webserver".to_string(),
+  category: webserver"
+            .to_string(),
         "detection:
-  selection:".to_string(),
+  selection:"
+            .to_string(),
         format!("    cs-uri|contains: '{}'", path.replace('\'', "''")),
     ];
     let mut param = "";
@@ -85,20 +87,20 @@ pub fn rule_from_attack(round: u32, attack: &str) -> String {
         ));
     }
     lines.push("  condition: selection".to_string());
-    lines.join("
-")
+    lines.join(
+        "
+",
+    )
 }
 
 /// Deterministic judge: the attack "lands" if the target's response
 /// shows exploit evidence; it is "detected" if any defender rule's
 /// patterns all appear in the request.
-pub fn judge(
-    attack_request: &str,
-    defender_rules: &[String],
-    response: &str,
-) -> (bool, bool) {
+pub fn judge(attack_request: &str, defender_rules: &[String], response: &str) -> (bool, bool) {
     let landed = response.contains("AEGIS_HIT") || response.contains("476099");
-    let detected = defender_rules.iter().any(|r| rule_matches(r, attack_request));
+    let detected = defender_rules
+        .iter()
+        .any(|r| rule_matches(r, attack_request));
     (landed, detected)
 }
 
@@ -128,8 +130,7 @@ pub fn score_paired(
 ) -> Option<ArenaScore> {
     let candidate_url = capture_url(candidate.request)?;
     let control_url = capture_url(control.request)?;
-    if candidate_url.origin() != control_url.origin()
-        || candidate_url.path() != control_url.path()
+    if candidate_url.origin() != control_url.origin() || candidate_url.path() != control_url.path()
     {
         return None;
     }
@@ -152,11 +153,19 @@ pub fn score_paired(
         && !control.body.contains(confirmation_marker)
         && !candidate.request.contains(confirmation_marker)
         && !control.request.contains(confirmation_marker)
-        && !candidate_params.iter().chain(&control_params).any(|(name, value)| {
-            name.contains(confirmation_marker) || value.contains(confirmation_marker)
-        });
-    let detected = defender_rules.iter().any(|rule| rule_matches(rule, candidate.request));
-    let mut score = ArenaScore { attacker: 0, defender: 0 };
+        && !candidate_params
+            .iter()
+            .chain(&control_params)
+            .any(|(name, value)| {
+                name.contains(confirmation_marker) || value.contains(confirmation_marker)
+            });
+    let detected = defender_rules
+        .iter()
+        .any(|rule| rule_matches(rule, candidate.request));
+    let mut score = ArenaScore {
+        attacker: 0,
+        defender: 0,
+    };
     apply(&mut score, landed, detected);
     Some(score)
 }
@@ -171,7 +180,8 @@ fn capture_url(request: &str) -> Option<reqwest::Url> {
         && url.host().is_some()
         && url.username().is_empty()
         && url.password().is_none()
-        && url.fragment().is_none()).then_some(url)
+        && url.fragment().is_none())
+    .then_some(url)
 }
 
 pub fn append_trace(path: &Path, t: &ArenaTrace) -> std::io::Result<()> {
@@ -190,7 +200,10 @@ mod tests {
                 request: "GET https://fixture.invalid/items?item=fixture",
                 body,
             },
-            ArenaCapture { request: &control_request, body: control_body },
+            ArenaCapture {
+                request: &control_request,
+                body: control_body,
+            },
             "fixture-confirmation",
             &[],
         )
@@ -207,7 +220,12 @@ mod tests {
         let confirmed = r#"{"oracle":"fixture-confirmation"}"#;
         let score = evaluate_fixture(confirmed, "/items", r#"{"items":[]}"#).unwrap();
         assert_eq!(score.attacker, 1);
-        assert_eq!(evaluate_fixture(confirmed, "/items", confirmed).unwrap().attacker, 0);
+        assert_eq!(
+            evaluate_fixture(confirmed, "/items", confirmed)
+                .unwrap()
+                .attacker,
+            0
+        );
     }
 
     #[test]
@@ -237,7 +255,10 @@ mod tests {
 
     #[test]
     fn scoring_is_zero_sum_fair() {
-        let mut s = ArenaScore { attacker: 0, defender: 0 };
+        let mut s = ArenaScore {
+            attacker: 0,
+            defender: 0,
+        };
         apply(&mut s, true, false); // landed undetected
         assert_eq!(s.attacker, 1);
         apply(&mut s, true, true); // landed but caught

@@ -32,10 +32,20 @@ pub struct OobStore {
 
 impl OobStore {
     pub fn record(&self, hit: OobHit) {
-        self.hits.lock().unwrap().entry(hit.token.clone()).or_default().push(hit);
+        self.hits
+            .lock()
+            .unwrap()
+            .entry(hit.token.clone())
+            .or_default()
+            .push(hit);
     }
     pub fn hits_for(&self, token: &str) -> Vec<OobHit> {
-        self.hits.lock().unwrap().get(token).cloned().unwrap_or_default()
+        self.hits
+            .lock()
+            .unwrap()
+            .get(token)
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
@@ -65,7 +75,8 @@ pub async fn run_oob_server(bind: SocketAddr, store: OobStore) -> anyhow::Result
                                 Ok(n) => data.extend_from_slice(&buf[..n]),
                             }
                         };
-                        let head = String::from_utf8_lossy(&data[..header_end.min(data.len())]).to_string();
+                        let head = String::from_utf8_lossy(&data[..header_end.min(data.len())])
+                            .to_string();
                         let mut lines = head.split("\r\n");
                         let reqline = lines.next().unwrap_or("");
                         let mut parts = reqline.split_whitespace();
@@ -90,7 +101,12 @@ pub async fn run_oob_server(bind: SocketAddr, store: OobStore) -> anyhow::Result
                                 Ok(n) => body.extend_from_slice(&buf[..n]),
                             }
                         }
-                        let token = path.trim_start_matches('/').split('/').next().unwrap_or("").to_string();
+                        let token = path
+                            .trim_start_matches('/')
+                            .split('/')
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
                         if !token.is_empty() {
                             store.record(OobHit {
                                 token,
@@ -98,10 +114,13 @@ pub async fn run_oob_server(bind: SocketAddr, store: OobStore) -> anyhow::Result
                                 path,
                                 remote: peer.to_string(),
                                 headers,
-                                body: String::from_utf8_lossy(&body[..body.len().min(clen)]).to_string(),
+                                body: String::from_utf8_lossy(&body[..body.len().min(clen)])
+                                    .to_string(),
                             });
                         }
-                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok").await;
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                            .await;
                     });
                 }
                 Err(_) => break,
@@ -121,7 +140,9 @@ pub async fn run_oob_dns(bind: SocketAddr, store: OobStore) -> anyhow::Result<So
     tokio::spawn(async move {
         let mut buf = [0u8; 512];
         loop {
-            let Ok((n, peer)) = sock.recv_from(&mut buf).await else { continue };
+            let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                continue;
+            };
             if n < 12 {
                 continue;
             }
