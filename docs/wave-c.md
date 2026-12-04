@@ -33,6 +33,8 @@ The evidence-only controller stores jobs, leases, outcomes and consumer acknowle
 
 ## Detection compatibility
 
+This matrix describes the bounded `aegis replay` CLI and the evaluation fixtures. The parent branch also provides a request-only `evaluate_rule` API for existing blue reports. Its recorded-request fields and tests are preserved.
+
 An embedded matcher keeps the fixture offline and makes field extraction and selection outcomes inspectable. A maintained Sigma backend or native Suricata offers broader language coverage and protocol decoding. This implementation consumes already recorded HTTP events. Its compatibility is limited to the following operations.
 
 | Format | Supported | Rejected or outside coverage |

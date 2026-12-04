@@ -206,13 +206,6 @@ impl Sigma {
         })
     }
 
-    pub(crate) fn url_only(&self) -> bool {
-        self.selections
-            .values()
-            .flatten()
-            .all(|p| matches!(p, Predicate::Text(f, ..) if f != "cs-method"))
-    }
-
     pub fn evaluate(&self, event: &WebEvent) -> Match {
         let selections: BTreeMap<_, _> = self
             .selections

@@ -10,24 +10,39 @@ fn verified_sqli() -> (Finding, Verdict) {
             class: FindingClass::Sqli,
             severity: Severity::High,
             title: "sqli in q".into(),
-            evidence: json!({"url": "http://t.com/search", "param": "q"}),
+            evidence: json!({
+                "request": {"url": "http://t.com/search?q=fixture%27signal", "method": "GET"},
+                "param": "q",
+                "payload": "fixture'signal",
+            }),
             verified: false,
         },
         Verdict::Verified {
-            reproduction: "GET /search?q=1'".into(),
+            reproduction: "local fixture observation".into(),
         },
     )
+}
+
+fn request(target: &str) -> RecordedRequest<'_> {
+    RecordedRequest {
+        method: Some("GET"),
+        target,
+        headers: &[],
+        body: None,
+    }
 }
 
 #[test]
 fn sigma_rule_generated_and_matches_attack_request() {
     let (f, _) = verified_sqli();
-    let rule = sigma_for(&f);
+    let rule = sigma_for(&f).unwrap();
     assert!(rule.content.contains("cs-uri-stem: /search"));
-    assert!(rule.content.contains("cs-uri-query|contains|all:"));
+    assert!(rule
+        .content
+        .contains("cs-uri-query|startswith: q=fixture%27signal"));
     assert!(rule.attck.contains(&"attack.t1190".to_string()));
-    assert!(sigma_matches(&rule, "http://t.com/search?q=1'"));
-    assert!(!sigma_matches(&rule, "http://t.com/other?x=1"));
+    assert!(evaluate_rule(&rule, &request("/search?q=fixture%27signal")).unwrap());
+    assert!(!evaluate_rule(&rule, &request("/other?x=1")).unwrap());
 }
 
 #[test]
@@ -36,9 +51,19 @@ fn blue_loop_writes_detections_and_report() {
     let entries = vec![verified_sqli()];
     let rep = run_blue(&entries, &dir).unwrap();
     assert_eq!(rep.detections.len(), 2, "sigma + suricata per finding");
+    assert_eq!(rep.replays.len(), 1);
     assert!(
-        rep.replays.is_empty(),
-        "no independently recorded event was supplied"
+        rep.replays[0].alert_fired,
+        "sigma must fire on the attack request"
+    );
+    assert_eq!(rep.replays[0].rules.len(), 2);
+    assert!(rep.replays[0]
+        .rules
+        .iter()
+        .all(|r| r.status == DetectionReplayStatus::Matched && r.rule_id.is_some()));
+    assert!(
+        !rep.replays[0].exploit_blocked,
+        "unpatched target: exploit still works"
     );
     assert_eq!(rep.patch_advisories.len(), 1);
     assert!(rep.patch_advisories[0]
@@ -50,20 +75,107 @@ fn blue_loop_writes_detections_and_report() {
 
 #[test]
 fn payload_aware_sigma_and_suricata() {
-    // A finding carrying its real payload: the sigma rule must pin it, and
-    // the suricata rule must be syntactically anchored on path + payload.
     let (mut f, _) = verified_sqli();
-    f.evidence["payload"] = json!("1' OR '1'='1");
-    let rule = sigma_for(&f);
-    assert!(aegis_blue::matcher::Sigma::parse(&rule.content).is_ok());
-    // Reconstructed attack carries the payload → fires; benign traffic to
-    // the same endpoint without the payload does NOT.
-    assert!(sigma_matches(&rule, "http://t.com/search?q=1' OR '1'='1"));
-    assert!(!sigma_matches(&rule, "http://t.com/search?q=shoes"));
-    let suri = suricata_for(&f);
+    f.evidence["request"]["url"] = json!("http://t.com/search?page=1&q=fixture%27signal");
+    let rule = sigma_for(&f).unwrap();
+    let suri = suricata_for(&f).unwrap();
     assert!(suri.content.starts_with("alert http"));
-    assert!(suri.content.contains("/search"));
+    assert!(suri.content.contains("http.uri.raw"));
     assert!(suri.content.contains("sid:8"));
+    for rule in [rule, suri] {
+        assert!(evaluate_rule(&rule, &request("/search?page=1&q=fixture%27signal")).unwrap());
+        assert!(!evaluate_rule(&rule, &request("/search?page=1&q=shoes")).unwrap());
+        assert!(
+            !evaluate_rule(&rule, &request("/search?page=1&other_q=fixture%27signal")).unwrap()
+        );
+        assert!(!evaluate_rule(
+            &rule,
+            &request("/other?page=1&q=fixture%27signal&path=/search")
+        )
+        .unwrap());
+    }
+}
+
+#[test]
+fn detection_report_distinguishes_misses_from_missing_evidence() {
+    let dir = std::env::temp_dir().join(format!("aegis-blue-{}", Uuid::new_v4()));
+    let (mut wrong, verdict) = verified_sqli();
+    wrong.evidence["payload"] = json!("wrong-fixture-marker");
+    let (mut missing, second_verdict) = verified_sqli();
+    missing.evidence.as_object_mut().unwrap().remove("payload");
+    let report = run_blue(&[(wrong, verdict), (missing, second_verdict)], &dir).unwrap();
+    assert_eq!(report.detections.len(), 2);
+    assert!(!report.replays[0].alert_fired);
+    assert!(report.replays[0]
+        .rules
+        .iter()
+        .all(|r| r.status == DetectionReplayStatus::NoMatch && r.rule_id.is_some()));
+    assert!(!report.replays[1].alert_fired);
+    assert!(report.replays[1]
+        .rules
+        .iter()
+        .all(|r| r.status == DetectionReplayStatus::CouldNotEvaluate && r.detail.is_some()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn parses_multi_selection_sigma_and_rejects_unsupported_conditions() {
+    let (f, _) = verified_sqli();
+    let mut rule = sigma_for(&f).unwrap();
+    rule.content = r#"
+detection:
+  path:
+    cs-uri-stem|startswith: '/sea'
+    cs-uri-stem|endswith: 'rch'
+  query:
+    cs-uri-query|contains|all: ['item=', 'marker']
+  body:
+    cs-body|contains: 'marker'
+  allow:
+    http-header-x-status: 'approved'
+  condition: path and (query or body) and not allow
+"#
+    .into();
+    let recorded = RecordedRequest {
+        method: Some("POST"),
+        target: "/search?item=ordinary",
+        headers: &[],
+        body: Some("fixture-marker"),
+    };
+    assert!(evaluate_rule(&rule, &recorded).unwrap());
+    assert!(evaluate_rule(&rule, &request("/search?item=marker")).unwrap());
+    assert!(!evaluate_rule(&rule, &request("/search?item=ordinary")).unwrap());
+    let approved = RecordedRequest {
+        headers: &[("X-Status", "APPROVED")],
+        ..recorded
+    };
+    assert!(!evaluate_rule(&rule, &approved).unwrap());
+    rule.content = rule.content.replace("not allow", "not unknown");
+    assert!(evaluate_rule(&rule, &approved).is_err());
+}
+
+#[test]
+fn parses_multi_content_suricata_and_rejects_unsupported_options() {
+    let (f, _) = verified_sqli();
+    let mut rule = suricata_for(&f).unwrap();
+    rule.content = r#"alert http any any -> any any (msg:"fixture"; flow:established,to_server;
+        http.method; content:"post"; nocase; http.uri.raw; content:"/search?"; startswith;
+        http.request_body; content:"fixture\;|20|marker"; sid:8; rev:1;)"#
+        .into();
+    let recorded = RecordedRequest {
+        method: Some("POST"),
+        target: "/search?item=ordinary",
+        headers: &[],
+        body: Some("fixture; marker"),
+    };
+    assert!(evaluate_rule(&rule, &recorded).unwrap());
+    let without_body = RecordedRequest {
+        body: None,
+        ..recorded
+    };
+    assert!(!evaluate_rule(&rule, &without_body).unwrap());
+    rule.content = rule.content.replace("sid:8;", "distance:1; sid:8;");
+    assert!(evaluate_rule(&rule, &without_body).is_err());
 }
 
 #[tokio::test]
