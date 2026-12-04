@@ -184,7 +184,29 @@ impl Cdp {
     }
 
     pub async fn close(mut self) -> Result<(), String> {
-        self.child.kill().await.map_err(|e| e.to_string())?;
-        self.profile_dir.close().map_err(|e| e.to_string())
+        // A hard kill can strand Chrome subprocesses that recreate profile files
+        // while the owner removes them. Let the browser flush and reap them first.
+        let message = json!({"id":self.next_id,"method":"Browser.close","params":{}});
+        let closing = tokio::time::timeout(Duration::from_secs(5), async {
+            self.ws
+                .send(Message::Text(message.to_string()))
+                .await
+                .map_err(|e| e.to_string())?;
+            let status = self.child.wait().await.map_err(|e| e.to_string())?;
+            if !status.success() {
+                return Err(format!("browser shutdown returned {status}"));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap_or_else(|_| Err("browser shutdown timed out".to_owned()));
+        if closing.is_err() && self.child.id().is_some() {
+            self.child
+                .kill()
+                .await
+                .map_err(|e| format!("browser cleanup failed: {e}"))?;
+        }
+        self.profile_dir.close().map_err(|e| e.to_string())?;
+        closing
     }
 }
