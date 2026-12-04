@@ -860,7 +860,10 @@ pub async fn worker_with_permit(
             "offline evidence worker requires an authenticated loopback controller"
         );
     }
-    let client = WorkerController::new(&ctl, token.as_deref())?;
+    let mut client = WorkerController::new(&ctl, token.as_deref())?;
+    if let Some(permit) = &permit {
+        client.jobs_url = format!("{}/{}", client.jobs_url, permit.engagement_id());
+    }
     println!("worker -> {ctl} (Ctrl+C to stop)");
     loop {
         match client.poll_job().await {

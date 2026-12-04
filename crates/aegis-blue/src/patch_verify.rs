@@ -75,3 +75,31 @@ pub async fn verify_patches(
     }
     out
 }
+
+/// Verify the bounded HTTP case using two independently collected bundles.
+pub fn verify_header_patch(
+    before: &std::path::Path,
+    after: &std::path::Path,
+) -> anyhow::Result<serde_json::Value> {
+    use aegis_evidence::bundle;
+    let (original, original_manifest) = bundle::verify_with_digest(before)?;
+    let (fixed, fixed_manifest) = bundle::verify_with_digest(after)?;
+    anyhow::ensure!(
+        original.engagement_id != fixed.engagement_id
+            && original.finished_unix_ms <= fixed.started_unix_ms,
+        "expected separate, ordered observations"
+    );
+    anyhow::ensure!(
+        !original.event.nosniff && fixed.event.nosniff,
+        "header regression failed"
+    );
+    anyhow::ensure!(
+        original.body_sha256 == fixed.body_sha256 && original.event.status == fixed.event.status,
+        "catalog functional regression"
+    );
+    Ok(
+        serde_json::json!({"case":bundle::CASE,"finding_id":crate::patch::header_finding_id(original.engagement_id),
+        "before_manifest_sha256":original_manifest,"after_manifest_sha256":fixed_manifest,
+        "security_regression":"passed","functional_regression":"passed"}),
+    )
+}

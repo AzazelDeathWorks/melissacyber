@@ -1,7 +1,6 @@
 """Measure the fixed benign HTTP case on the shipped fixture in a disposable Git worktree."""
 import argparse
 import contextlib
-import difflib
 import hashlib
 import http.server
 import json
@@ -29,6 +28,11 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def file_digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f,"sha256").hexdigest()
+
+
 def write_json(path, value):
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
 
@@ -41,15 +45,6 @@ def require(condition, message):
 def command(*args, cwd=ROOT, timeout=30):
     return subprocess.run(args, cwd=cwd, check=True, timeout=timeout, stdout=subprocess.PIPE,
                           text=True).stdout
-
-
-def proposal(source):
-    require(digest(source.encode()) == BASE_HASH and source.count(ANCHOR) == 1,
-            "unsupported source revision or ambiguous response writer")
-    fixed = source.replace(ANCHOR, INSERT + ANCHOR)
-    diff = "".join(difflib.unified_diff(source.splitlines(True), fixed.splitlines(True),
-                                        fromfile="a/" + str(FIXTURE), tofile="b/" + str(FIXTURE)))
-    return fixed, diff
 
 
 @contextlib.contextmanager
@@ -141,7 +136,10 @@ def evaluate(opts):
             before, rules_before, t0 = capture(cli, tree, out, "before")
             require(not before["event"]["nosniff"] and rules_before[RULES[0]]["matched"],
                     "baseline finding was not observed")
-            fixed, diff = proposal(src)
+            proposed=json.loads(command(cli, "propose-patch", "--evidence", out/"before", "--source-root", tree))
+            write_json(out/"proposal.json",proposed)
+            diff=proposed["diff"]
+            fixed=src.replace(ANCHOR,INSERT+ANCHOR)
             patch = out / "candidate.diff"
             candidate = opts.candidate.read_bytes() if opts.candidate else diff.encode()
             require(candidate == diff.encode(), "candidate does not match the supported header-only repair")
@@ -155,6 +153,9 @@ def evaluate(opts):
                     "fixture indentation lint failed")
             command("git", "diff", "--check", cwd=tree)
             after, rules_after, t1 = capture(cli, tree, out, "after")
+            verification=json.loads(command(cli,"verify-patch","--before",out/"before","--after",out/"after"))
+            require(verification["finding_id"]==proposed["finding_id"],"finding identity changed")
+            write_json(out/"patch-verification.json",verification)
             require(after["event"]["nosniff"] and not rules_after[RULES[0]]["matched"],
                     "candidate failed the header regression")
             require(before["body_sha256"] == after["body_sha256"] and
@@ -166,9 +167,9 @@ def evaluate(opts):
                     "worktree cleanup failed")
     metrics = benchmark(cli, out)
     result = {
-        "commit": commit, "tracked_changes_at_start":tracked_changes, "tool_sha256": digest(cli.read_bytes()), "fixture_sha256": BASE_HASH,
+        "commit": commit, "tracked_changes_at_start":tracked_changes, "tool_sha256": file_digest(cli), "fixture_sha256": BASE_HASH,
         "patched_fixture_sha256": digest(fixed.encode()), "patch": "verified_candidate_pending_approval",
-        "root_cause": "H._r finalizes the response headers without setting X-Content-Type-Options.",
+        "root_cause":proposed["rationale"],
         "rules": metrics, "dataset_sha256": digest((ROOT / "evaluation/held-out.jsonl").read_bytes()),
         "suite": "response-headers", "http_observations": 2, "http_elapsed_ns_including_cli": [t0, t1],
         "python": sys.version, "rustc": command("rustc", "-Vv").strip(), "cargo": command("cargo", "-V").strip(),
@@ -178,6 +179,7 @@ def evaluate(opts):
         "cpu_quota": Path("/sys/fs/cgroup/cpu.max").read_text().strip() if Path("/sys/fs/cgroup/cpu.max").exists() else None,
         "available_cpus": len(os.sched_getaffinity(0)), "machine_memory_bytes": os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"),
         "memory_limit_bytes": Path("/sys/fs/cgroup/memory.max").read_text().strip() if Path("/sys/fs/cgroup/memory.max").exists() else None,
+        "driver_peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
         "max_child_rss_kib": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss, "model_api_cost_usd": 0,
     }
     write_json(out / "evaluation.json", result)

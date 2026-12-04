@@ -40,7 +40,7 @@ def gate(out):
         missing = sorted(set(tests) - passed)
         skipped = bool(re.search(r"^test .* \.\.\. ignored|\b[1-9][0-9]* ignored;", text, re.M))
         if name=="cli-negative-tests":
-            required={"test_response_secrets_excluded_from_every_bundle_file","test_candidate_rejects_empty_unrelated_and_function_removal","test_real_worker_and_controller_bind_jobs_to_operator_evidence","test_scope_refused_before_connection","test_tampered_and_missing_bundle_never_replays"}
+            required={"test_process_crashes_reassign_a_committed_lease","test_response_secrets_excluded_from_every_bundle_file","test_candidate_rejects_empty_unrelated_and_function_removal","test_real_worker_and_controller_bind_jobs_to_operator_evidence","test_scope_refused_before_connection","test_tampered_and_missing_bundle_never_replays"}
             completed=set(re.findall(r"^(test_\w+) \(.*?\) \.\.\. ok$",text,re.M))
             missing=sorted(required-completed)
             skipped="skipped" in text
@@ -65,6 +65,8 @@ def gate(out):
            "missing_corrupt_inconsistent_and_duplicate_publications_fail_closed",
            "evidence_queue::tests::crash_recovery_rejects_stale_lease_and_persists_ack",
            "evidence_queue::tests::storage_failure_rolls_back_the_result",
+           "evidence_queue::tests::engagements_cannot_consume_each_others_leases",
+           "evidence_queue::tests::concurrent_cancel_and_complete_have_one_terminal_outcome",
            "evidence_queue::tests::cancellation_and_deadline_win_over_late_outcome",
            "run_pipeline::worker_tests::worker_refuses_job_without_enforcement",
            "loopback_allow_rules_do_not_authorize_the_other_address_family",
@@ -80,7 +82,7 @@ def gate(out):
         check(f"independent-verification-{i}",[sys.executable,"scripts/check_wave_c.py",path],timeout=30)
 
     runs=[json.loads((out/f"run-{i}/evaluation.json").read_text()) for i in (1,2,3)]
-    if any(r["rules"]!=runs[0]["rules"] or r["commit"]!=runs[0]["commit"] or r["tool_sha256"]!=runs[0]["tool_sha256"] for r in runs):
+    if any(r["tracked_changes_at_start"] or r["rules"]!=runs[0]["rules"] or r["commit"]!=runs[0]["commit"] or r["tool_sha256"]!=runs[0]["tool_sha256"] for r in runs):
         raise ValueError("repeated runs disagree on checkout, executable or rule results")
     elapsed=[t/1_000_000 for r in runs for t in r["http_elapsed_ns_including_cli"]]
     summary={"commit":runs[0]["commit"],"completed_runs":len(runs),"http_observations":sum(r["http_observations"] for r in runs),

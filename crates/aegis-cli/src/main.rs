@@ -136,6 +136,20 @@ enum Cmd {
         #[arg(long)]
         rule: PathBuf,
     },
+    /// Produce a source repair from a verified response-header finding.
+    ProposePatch {
+        #[arg(long)]
+        evidence: PathBuf,
+        #[arg(long)]
+        source_root: PathBuf,
+    },
+    /// Compare the observed security header and catalog behavior across a candidate.
+    VerifyPatch {
+        #[arg(long)]
+        before: PathBuf,
+        #[arg(long)]
+        after: PathBuf,
+    },
     /// Verify the digests, case identity and outcome of a bounded evaluation bundle.
     VerifyEvidence { dir: PathBuf },
     /// Render a report from an engagement's artifacts.
@@ -229,6 +243,26 @@ async fn run_cli() -> anyhow::Result<()> {
                 .open(dir.join(format!("{id}.decision")))?;
             f.write_all(decision.as_bytes())?;
             println!("{decision}: {id}");
+        }
+        Cmd::ProposePatch {
+            evidence,
+            source_root,
+        } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&aegis_blue::patch::propose_header_patch(
+                    &evidence,
+                    &source_root
+                )?)?
+            );
+        }
+        Cmd::VerifyPatch { before, after } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&aegis_blue::patch_verify::verify_header_patch(
+                    &before, &after
+                )?)?
+            );
         }
         Cmd::VerifyEvidence { dir } => {
             let observation = aegis_evidence::bundle::verify(&dir)?;

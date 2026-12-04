@@ -92,12 +92,18 @@ impl EvidenceQueue {
                 }
                 ("200 OK", json!({"queued":true}))
             }
-            "GET /jobs" => {
+            // A legacy poll has no engagement binding and must never consume evidence work.
+            "GET /jobs" => ("204 No Content", Value::Null),
+            route if route.starts_with("GET /jobs/") => {
+                let Ok(engagement) = Uuid::parse_str(&route["GET /jobs/".len()..]) else {
+                    return Ok(BAD);
+                };
                 let item: Option<(String, String)> = tx
                     .query_row(
                         "SELECT id,job FROM evidence_jobs
-                    WHERE state='ready' OR (state='leased' AND until_ms<=?) ORDER BY rowid LIMIT 1",
-                        [now],
+                    WHERE json_extract(job,'$.engagement_id')=?1
+                      AND (state='ready' OR (state='leased' AND until_ms<=?2)) ORDER BY rowid LIMIT 1",
+                        params![engagement.to_string(),now],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
@@ -228,6 +234,14 @@ mod tests {
             .dispatch(route, &serde_json::to_vec(body).unwrap(), t)
             .unwrap()
     }
+    fn fetch(q: &EvidenceQueue, j: &Value, t: i64) -> Reply {
+        send(
+            q,
+            &format!("GET /jobs/{}", j["engagement_id"].as_str().unwrap()),
+            &Value::Null,
+            t,
+        )
+    }
     fn outcome(job: &Value) -> Value {
         json!({"job_id":job["job_id"],"lease_id":job["lease_id"],"result_id":job["job_id"],"engagement_id":job["engagement_id"],"status":"integrity_checked","manifest_sha256":"a".repeat(64),"authorization_sha256":job["authorization_sha256"]})
     }
@@ -241,11 +255,11 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(send(&q, "POST /jobs", &j, 0).0, "200 OK");
         }
-        let first = send(&q, "GET /jobs", &Value::Null, 1).1;
+        let first = fetch(&q, &j, 1).1;
         drop(q);
         let q = open();
-        assert_eq!(send(&q, "GET /jobs", &Value::Null, 2).0, "204 No Content");
-        let retry = send(&q, "GET /jobs", &Value::Null, 3002).1;
+        assert_eq!(fetch(&q, &j, 2).0, "204 No Content");
+        let retry = fetch(&q, &j, 3002).1;
         assert_ne!(first["lease_id"], retry["lease_id"]);
         assert_eq!(
             send(&q, "POST /results", &outcome(&first), 3003).1["discarded"],
@@ -279,7 +293,7 @@ mod tests {
             let q = EvidenceQueue::open(Path::new(":memory:")).unwrap();
             let j = job();
             assert_eq!(send(&q, "POST /jobs", &j, 1).0, "200 OK");
-            let lease = send(&q, "GET /jobs", &Value::Null, 2).1;
+            let lease = fetch(&q, &j, 2).1;
             if cancel {
                 assert_eq!(
                     send(&q, "POST /jobs/cancel", &j["job_id"], 3).1["cancelled"],
@@ -315,20 +329,67 @@ mod tests {
             v[key] = bad;
             assert_eq!(send(&q, "POST /jobs", &v, 1).0, "400 Bad Request");
         }
-        assert_eq!(send(&q, "GET /jobs", &Value::Null, 2).0, "204 No Content");
+        assert_eq!(fetch(&q, &j, 2).0, "204 No Content");
         assert_eq!(send(&q, "POST /jobs", &j, 2).0, "200 OK");
         let mut changed = j.clone();
         changed["engagement_id"] = json!(Uuid::new_v4());
         assert_eq!(send(&q, "POST /jobs", &changed, 3).0, "409 Conflict");
-        let lease = send(&q, "GET /jobs", &Value::Null, 4).1;
+        let lease = fetch(&q, &j, 4).1;
         assert_eq!(lease["engagement_id"], j["engagement_id"]);
+    }
+    #[test]
+    fn engagements_cannot_consume_each_others_leases() {
+        let q = EvidenceQueue::open(Path::new(":memory:")).unwrap();
+        let a = job();
+        let b = job();
+        for j in [&a, &b] {
+            assert_eq!(send(&q, "POST /jobs", j, 1).0, "200 OK");
+        }
+        assert_eq!(send(&q, "GET /jobs", &Value::Null, 2).0, "204 No Content");
+        assert_eq!(fetch(&q, &b, 2).1["job_id"], b["job_id"]);
+        assert_eq!(fetch(&q, &b, 3).0, "204 No Content");
+        assert_eq!(fetch(&q, &a, 3).1["job_id"], a["job_id"]);
+    }
+    #[test]
+    fn concurrent_cancel_and_complete_have_one_terminal_outcome() {
+        use std::sync::{Arc, Barrier};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("race.sqlite");
+        let q = EvidenceQueue::open(&path).unwrap();
+        let j = job();
+        send(&q, "POST /jobs", &j, 0);
+        let lease = fetch(&q, &j, 1).1;
+        let gate = Arc::new(Barrier::new(2));
+        let threads = [
+            ("POST /jobs/cancel", j["job_id"].clone()),
+            ("POST /results", outcome(&lease)),
+        ]
+        .map(|(route, v)| {
+            let db = EvidenceQueue::open(&path).unwrap();
+            let barrier = gate.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                send(&db, route, &v, 2).1
+            })
+        });
+        let [cancel, result] = threads.map(|t| t.join().unwrap());
+        let won = cancel["cancelled"] == 1;
+        assert_eq!(result["stored"], !won);
+        assert_eq!(
+            send(&q, "GET /results", &Value::Null, 3)
+                .1
+                .as_array()
+                .unwrap()
+                .len(),
+            usize::from(!won)
+        );
     }
     #[test]
     fn storage_failure_rolls_back_the_result() {
         let q = EvidenceQueue::open(Path::new(":memory:")).unwrap();
         let j = job();
         send(&q, "POST /jobs", &j, 0);
-        let lease = send(&q, "GET /jobs", &Value::Null, 1).1;
+        let lease = fetch(&q, &j, 1).1;
         q.0.lock().unwrap().execute_batch("CREATE TRIGGER fault BEFORE UPDATE OF result ON evidence_jobs BEGIN SELECT RAISE(ABORT,'disk failure'); END;").unwrap();
         assert!(q
             .dispatch(

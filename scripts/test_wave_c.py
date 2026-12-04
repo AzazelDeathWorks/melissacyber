@@ -17,7 +17,7 @@ import time
 import unittest
 import uuid
 
-from wave_c import ROOT, FIXTURE, capture, proposal
+from wave_c import ROOT, FIXTURE, capture, command
 
 CLI = Path(os.environ.get("AEGIS_TEST_CLI", ROOT / "target/debug/aegis-cli")).resolve()
 TOKEN = "synthetic-controller-token"
@@ -117,7 +117,9 @@ class DefensiveCLI(unittest.TestCase):
 
     def test_candidate_rejects_empty_unrelated_and_function_removal(self):
         source = (ROOT / FIXTURE).read_text()
-        _, diff = proposal(source)
+        diff = json.loads(command(CLI,"propose-patch","--evidence",self.bundle,"--source-root",ROOT))["diff"]
+        self.cli_fails("verify-patch","--before",self.bundle,"--after",self.bundle)
+        self.cli_fails("propose-patch","--evidence",self.bundle,"--source-root",self.out)
         for i, candidate in enumerate(["", diff.replace("nosniff", "off"),
                                       diff + "\n--- a/tests.py\n+++ b/tests.py\n",
                                       diff.replace('self.send_header("X-Content-Type-Options", "nosniff")', "return")]):
@@ -130,6 +132,68 @@ class DefensiveCLI(unittest.TestCase):
             self.assertIn(b"candidate does not match", result.stderr)
             self.assertFalse((self.out/f"reject-{i}/evaluation-manifest.json").exists())
             self.assertEqual((ROOT/FIXTURE).read_text(), source)
+
+    def test_process_crashes_reassign_a_committed_lease(self):
+        db=self.out/"crash.sqlite"
+        server_args=["serve","--evidence-queue",db,"--port","0","--token",TOKEN]
+        def port_of(proc):
+            self.assertTrue(select.select([proc.stdout],[],[],5)[0],"controller startup timed out")
+            return int(proc.stdout.readline().decode().strip().rsplit(":",1)[1])
+        def call(port,method,path,obj=None):
+            conn=http.client.HTTPConnection("127.0.0.1",port,timeout=3)
+            try:
+                conn.request(method,path,None if obj is None else json.dumps(obj),{"Authorization":"Bearer "+TOKEN})
+                response=conn.getresponse()
+                self.assertEqual(response.status,200)
+                return json.loads(response.read())
+            finally:
+                conn.close()
+        def worker(port):
+            return process(["worker","--controller",f"http://127.0.0.1:{port}","--scope",self.scope,
+                            "--evidence-dir",self.bundle],env=dict(os.environ,AEGIS_CONTROLLER_TOKEN=TOKEN))
+        j=dict(protocol_version=1,operation="verify_evidence",job_id=str(uuid.uuid4()),
+               engagement_id=self.obs["engagement_id"],authorization_sha256=self.obs["authorization_sha256"],
+               deadline_unix_ms=int(time.time()*1000)+25000)
+        with process(server_args) as first:
+            port=port_of(first)
+            self.assertEqual(call(port,"POST","/jobs",j),{"queued":True})
+            leased=threading.Event()
+            release=threading.Event()
+            class PauseDelivery(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    # Forward to the real controller, then lose the connection after its lease commits.
+                    original=call(port,"GET",self.path)
+                    if original["job_id"]==j["job_id"] and original.get("lease_id"):
+                        leased.set()
+                    release.wait(5)
+            with http.server.HTTPServer(("127.0.0.1",0),PauseDelivery) as relay:
+                thread=threading.Thread(target=relay.handle_request)
+                relay.timeout=5
+                thread.start()
+                try:
+                    with worker(relay.server_port) as lost:
+                        self.assertTrue(leased.wait(5),"worker did not acquire the real lease")
+                        lost.kill()
+                        lost.wait(timeout=3)
+                finally:
+                    release.set()
+                    thread.join(6)
+                    self.assertFalse(thread.is_alive())
+            first.kill()
+            first.wait(timeout=3)
+        with process(server_args) as recovered:
+            port=port_of(recovered)
+            with worker(port):
+                until=time.monotonic()+9
+                while time.monotonic()<until:
+                    pending=call(port,"GET","/results")
+                    if pending:
+                        break
+                    time.sleep(.05)
+                else:
+                    self.fail("committed lease was lost after restart")
+                self.assertEqual([(r["result_id"],r["status"]) for r in pending],[(j["job_id"],"integrity_checked")])
+                self.assertEqual(call(port,"POST","/results/ack",[j["job_id"]]),{"acknowledged":1})
 
     def test_real_worker_and_controller_bind_jobs_to_operator_evidence(self):
         path = self.out / "worker-copy"
@@ -158,7 +222,7 @@ class DefensiveCLI(unittest.TestCase):
             self.assertEqual(request("POST", "/jobs", job, token="wrong")[0], 401)
             self.assertEqual(request("GET", "/jobs")[0], 204)
             self.assertEqual(request("POST", "/jobs", dict(job, command="untrusted"))[0], 400)
-            bad = dict(job, engagement_id=str(uuid.uuid4()), job_id=str(uuid.uuid4()))
+            bad = dict(job, authorization_sha256="0"*64, job_id=str(uuid.uuid4()))
             for j in (job, job, bad):
                 self.assertEqual(request("POST", "/jobs", j)[0], 200)
             def result_count(n):

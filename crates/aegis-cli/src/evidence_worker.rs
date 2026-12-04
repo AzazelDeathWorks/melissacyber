@@ -30,6 +30,10 @@ pub struct Permit {
 }
 
 impl Permit {
+    pub fn engagement_id(&self) -> Uuid {
+        self.engagement
+    }
+
     pub fn load(dir: &Path, scope_file: &Path) -> Result<Self> {
         let bytes = aegis_blue::matcher::read_input(scope_file, 65536)?;
         let scope: Scope = serde_yaml::from_slice(&bytes)?;

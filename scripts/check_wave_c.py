@@ -18,7 +18,7 @@ def digest(path):
 
 
 def verify(root):
-    required = {"candidate.diff", "evaluation.json", "events.jsonl"}
+    required = {"candidate.diff","proposal.json","patch-verification.json","evaluation.json","events.jsonl"}
     for phase in ("before", "after"):
         required.update({f"{phase}-scope.json", f"{phase}-replay.json",
                          *(f"{phase}/{p}.json" for p in ("observation","manifest","report"))})
@@ -61,6 +61,12 @@ def verify(root):
     diff="".join(difflib.unified_diff(source.splitlines(True),expected.splitlines(True),
                                       fromfile="a/lab/vulnerable_app.py",tofile="b/lab/vulnerable_app.py"))
     check((root/"candidate.diff").read_text()==diff and insertion in diff,"candidate source mismatch")
+    proposal=json.loads((root/"proposal.json").read_text())
+    verification=json.loads((root/"patch-verification.json").read_text())
+    check(proposal["diff"]==diff and proposal["finding_id"]==verification["finding_id"],"unbound repair")
+    check(verification["security_regression"]==verification["functional_regression"]=="passed"
+          and all(verification[f"{phase}_manifest_sha256"]==digest(root/phase/"manifest.json") for phase in ("before","after")),
+          "unbound patch verification")
     dataset=Path(__file__).resolve().parents[1]/"evaluation/held-out.jsonl"
     check(metrics["dataset_sha256"]==digest(dataset) and metrics["http_observations"]==2,
           "unexpected evaluation dataset or case count")
