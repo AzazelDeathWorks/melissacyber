@@ -195,8 +195,9 @@ class DefensiveCLI(unittest.TestCase):
                     time.sleep(.05)
                 else:
                     self.fail("committed lease was lost after restart")
-                self.assertEqual([(r["result_id"],r["status"]) for r in pending],[(j["job_id"],"integrity_checked")])
-                self.assertEqual(call(port,"POST","/results/ack",[j["job_id"]]),{"acknowledged":1})
+                self.assertEqual([(r["job_id"],r["status"]) for r in pending],[(j["job_id"],"integrity_checked")])
+                self.assertNotEqual(pending[0]["result_id"],j["job_id"])
+                self.assertEqual(call(port,"POST","/results/ack",[pending[0]["result_id"]]),{"acknowledged":1})
 
     def test_real_worker_and_controller_bind_jobs_to_operator_evidence(self):
         path = self.out / "worker-copy"
@@ -262,14 +263,15 @@ class DefensiveCLI(unittest.TestCase):
             args = ["worker", "--controller", f"http://127.0.0.1:{port}",
                     "--scope", self.scope, "--evidence-dir", path]
             with process(args, env):
-                outcomes = {r["result_id"]:r["status"] for r in result_count(2)}
+                pending = result_count(2)
+                outcomes = {r["job_id"]:r["status"] for r in pending}
                 self.assertEqual(outcomes,{job["job_id"]:"integrity_checked",bad["job_id"]:"rejected"})
-                self.assertEqual(request("POST","/results/ack",list(outcomes))[1],{"acknowledged":2})
+                self.assertEqual(request("POST","/results/ack",[r["result_id"] for r in pending])[1],{"acknowledged":2})
                 (path/"report.json").write_text("{}")
                 changed = dict(job, job_id=str(uuid.uuid4()))
                 self.assertEqual(request("POST","/jobs",changed)[0],200)
                 self.assertEqual(result_count(1)[0]["status"],"rejected")
-            self.assertEqual(request("GET","/results")[1][0]["result_id"],changed["job_id"])
+            self.assertEqual(request("GET","/results")[1][0]["job_id"],changed["job_id"])
 
 
 if __name__ == "__main__":

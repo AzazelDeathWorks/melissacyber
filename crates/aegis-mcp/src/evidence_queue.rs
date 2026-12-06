@@ -30,9 +30,17 @@ type Reply = (&'static str, Value);
 const BAD: Reply = ("400 Bad Request", Value::Null);
 const FORBIDDEN: Reply = ("403 Forbidden", Value::Null);
 
+fn attach_receipt(result: &mut Value, job_id: &str) {
+    let mut receipt = Uuid::new_v4().to_string();
+    while receipt == job_id {
+        receipt = Uuid::new_v4().to_string();
+    }
+    result["result_id"] = json!(receipt);
+}
+
 impl EvidenceQueue {
     pub fn open(path: &Path) -> Result<Self> {
-        let db = Connection::open(path)?;
+        let mut db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_millis(500))?;
         db.execute_batch(
             "PRAGMA synchronous=FULL;
@@ -40,6 +48,25 @@ impl EvidenceQueue {
                 id TEXT PRIMARY KEY, job TEXT NOT NULL, deadline INTEGER NOT NULL,
                 state TEXT NOT NULL, lease TEXT, until_ms INTEGER, result TEXT);",
         )?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let pending = {
+            let mut stmt = tx.prepare(
+                "SELECT id,result FROM evidence_jobs WHERE state='done'
+                 AND json_extract(result,'$.result_id') IS NULL",
+            )?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (id, result) in pending {
+            let mut result: Value = serde_json::from_str(&result)?;
+            attach_receipt(&mut result, &id);
+            tx.execute(
+                "UPDATE evidence_jobs SET result=? WHERE id=?",
+                params![result.to_string(), id],
+            )?;
+        }
+        tx.commit()?;
         Ok(Self(Mutex::new(db)))
     }
 
@@ -72,8 +99,21 @@ impl EvidenceQueue {
             "DELETE FROM evidence_jobs WHERE deadline<=? AND state IN ('acked','cancelled')",
             [now],
         )?;
-        let expired = json!({"status":"expired"});
-        tx.execute("UPDATE evidence_jobs SET state='done',result=?1 WHERE deadline<=?2 AND state IN ('ready','leased')",params![expired.to_string(),now])?;
+        let expired = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM evidence_jobs WHERE deadline<=? AND state IN ('ready','leased')",
+            )?;
+            let rows = stmt.query_map([now], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for id in expired {
+            let mut result = json!({"status":"expired"});
+            attach_receipt(&mut result, &id);
+            tx.execute(
+                "UPDATE evidence_jobs SET state='done',result=? WHERE id=?",
+                params![result.to_string(), id],
+            )?;
+        }
         let reply = match route {
             "POST /jobs" => {
                 let Ok(job) = serde_json::from_slice::<EvidenceJob>(body) else {
@@ -200,7 +240,7 @@ impl EvidenceQueue {
                             && state == "leased"
                             && until.is_some_and(|t| t > now) =>
                     {
-                        let result = match data["status"].as_str() {
+                        let mut result = match data["status"].as_str() {
                             Some("integrity_checked")
                                 if data["authorization_sha256"] == job.authorization_sha256
                                     && data["manifest_sha256"].as_str().is_some_and(|s| {
@@ -214,6 +254,7 @@ impl EvidenceQueue {
                             }
                             _ => return Ok(BAD),
                         };
+                        attach_receipt(&mut result, &id.to_string());
                         tx.execute(
                             "UPDATE evidence_jobs SET result=?,state='done' WHERE id=?",
                             params![result.to_string(), id.to_string()],
@@ -232,7 +273,7 @@ impl EvidenceQueue {
                 let mut values = Vec::new();
                 while let Some(row) = rows.next()? {
                     let mut value: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
-                    value["result_id"] = json!(row.get::<_, String>(0)?);
+                    value["job_id"] = json!(row.get::<_, String>(0)?);
                     values.push(value);
                 }
                 ("200 OK", json!(values))
@@ -246,7 +287,11 @@ impl EvidenceQueue {
                 }
                 let mut n = 0;
                 for id in ids {
-                    n+=tx.execute("UPDATE evidence_jobs SET state='acked',result=NULL WHERE id=? AND state='done'",[id.to_string()])?;
+                    n += tx.execute(
+                        "UPDATE evidence_jobs SET state='acked',result=NULL
+                         WHERE state='done' AND json_extract(result,'$.result_id')=?",
+                        [id.to_string()],
+                    )?;
                 }
                 ("200 OK", json!({"acknowledged":n}))
             }
@@ -319,8 +364,9 @@ mod tests {
         );
         let pending = send(&open(), "GET /results", &Value::Null, 3004).1;
         assert_eq!(pending.as_array().unwrap().len(), 1);
-        assert_eq!(pending[0]["result_id"], j["job_id"]);
-        let ids = json!([j["job_id"]]);
+        assert_eq!(pending[0]["job_id"], j["job_id"]);
+        assert_ne!(pending[0]["result_id"], j["job_id"]);
+        let ids = json!([pending[0]["result_id"]]);
         assert_eq!(
             send(&q, "POST /results/ack", &ids, 3005).1["acknowledged"],
             1
@@ -334,6 +380,45 @@ mod tests {
             true
         );
         assert_eq!(send(&q, "GET /results", &Value::Null, 3008).1, json!([]));
+    }
+    #[test]
+    fn stale_ack_cannot_remove_a_new_result_for_a_reused_job_id() {
+        let q = EvidenceQueue::open(Path::new(":memory:")).unwrap();
+        let mut j = job();
+        assert_eq!(send(&q, "POST /jobs", &j, 0).0, "200 OK");
+        let lease = fetch(&q, &j, 1).1;
+        assert_eq!(
+            send(&q, "POST /results", &outcome(&lease), 2).1["stored"],
+            true
+        );
+        let first = send(&q, "GET /results", &Value::Null, 3).1;
+        let ack = json!([first[0]["result_id"]]);
+        assert_eq!(send(&q, "POST /results/ack", &ack, 4).1["acknowledged"], 1);
+
+        j["deadline_unix_ms"] = json!(24_000);
+        assert_eq!(send(&q, "POST /jobs", &j, 12_001).0, "200 OK");
+        let lease = fetch(&q, &j, 12_002).1;
+        assert_eq!(
+            send(&q, "POST /results", &outcome(&lease), 12_003).1["stored"],
+            true
+        );
+        assert_eq!(
+            send(&q, "POST /results/ack", &ack, 12_004).1["acknowledged"],
+            0
+        );
+        let next = send(&q, "GET /results", &Value::Null, 12_005).1;
+        assert_eq!(next[0]["job_id"], j["job_id"]);
+        assert_ne!(next[0]["result_id"], first[0]["result_id"]);
+        assert_eq!(
+            send(
+                &q,
+                "POST /results/ack",
+                &json!([next[0]["result_id"]]),
+                12_006
+            )
+            .1["acknowledged"],
+            1
+        );
     }
     #[test]
     fn cancellation_and_deadline_win_over_late_outcome() {
