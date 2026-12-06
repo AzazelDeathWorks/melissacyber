@@ -31,3 +31,27 @@ fn gate_publishes_one_complete_decision() {
         if approved { "approve" } else { "deny" }
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn gate_decision_mode_respects_the_operator_umask() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    for (umask, expected) in [("022", 0o644), ("027", 0o640), ("077", 0o600)] {
+        let id = uuid::Uuid::new_v4().to_string();
+        std::fs::write(dir.path().join(format!("pending-{id}.json")), "{}").unwrap();
+        let output = Command::new("sh")
+            .args(["-c", r#"umask "$1" && shift && exec "$@""#, "sh", umask])
+            .args([env!("CARGO_BIN_EXE_aegis-cli"), "gate", "--dir"])
+            .arg(dir.path())
+            .args(["--id", &id])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        let decision = dir.path().join(format!("{id}.decision"));
+        assert_eq!(std::fs::read_to_string(&decision).unwrap(), "approve");
+        let mode = std::fs::metadata(decision).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, expected, "umask {umask}");
+    }
+}
