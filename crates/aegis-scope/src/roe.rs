@@ -37,6 +37,11 @@ impl Default for Roe {
 impl Roe {
     /// Evaluate attestation and an optional inclusive UTC time window.
     pub fn require_authorization(&self, unix_seconds: u64) -> anyhow::Result<()> {
+        self.authorization_window_end(unix_seconds).map(|_| ())
+    }
+
+    /// Return the inclusive Unix second at the end of the currently authorized window.
+    pub fn authorization_window_end(&self, unix_seconds: u64) -> anyhow::Result<Option<u64>> {
         anyhow::ensure!(
             self.authorization_statement
                 .as_ref()
@@ -69,7 +74,12 @@ impl Roe {
                 },
                 "outside authorized UTC window"
             );
+            let remaining = (end + 1440 - now) % 1440 * 60 + (59 - unix_seconds % 60);
+            let end = unix_seconds
+                .checked_add(remaining)
+                .ok_or_else(|| anyhow::anyhow!("authorization window end overflow"))?;
+            return Ok(Some(end));
         }
-        Ok(())
+        Ok(None)
     }
 }

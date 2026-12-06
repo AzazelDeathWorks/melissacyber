@@ -37,6 +37,7 @@ async fn mcp_and_worker_queue_roundtrip() {
         jobs: Mutex::new(Default::default()),
         results: Mutex::default(),
         token: None,
+        authorization_ends_at: None,
     });
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();

@@ -747,9 +747,9 @@ pub async fn serve(port: u16, _mcp: bool, bind: &str, token: Option<String>) -> 
         );
     }
     let scope: Scope = serde_yaml::from_slice(&std::fs::read("scope.yaml")?)?;
-    scope
+    let authorization_ends_at = scope
         .roe
-        .require_authorization(crate::header_case::timestamp()? / 1000)?;
+        .authorization_window_end(crate::header_case::timestamp()? / 1000)?;
     anyhow::ensure!(!scope.egress_allow.is_empty(), "empty server scope");
     let oob_store = OobStore::default();
     let oob_addr = run_oob_server(
@@ -831,6 +831,7 @@ pub async fn serve(port: u16, _mcp: bool, bind: &str, token: Option<String>) -> 
         jobs: std::sync::Mutex::new(std::collections::VecDeque::new()),
         results: std::sync::Mutex::default(),
         token,
+        authorization_ends_at,
     });
     println!("melissacyber server on {bind}:{port} — POST /mcp (JSON-RPC), POST/GET /jobs, POST/GET /results, POST /results/ack");
     aegis_mcp::serve(state, SocketAddr::new(bind_ip, port)).await

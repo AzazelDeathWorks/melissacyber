@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::time::{timeout_at, Duration, Instant};
@@ -34,6 +35,8 @@ pub struct McpState {
     pub results: Mutex<ResultStore>,
     /// Bearer token required on non-local binds (None = loopback only).
     pub token: Option<String>,
+    /// Inclusive Unix second at the end of the authorization active at startup.
+    pub authorization_ends_at: Option<u64>,
 }
 
 #[derive(Default)]
@@ -134,6 +137,15 @@ async fn handle_rpc(st: &McpState, req: &Value) -> Value {
         }),
         "tools/list" | "tools%2Flist" => tool_list(),
         "tools/call" => {
+            if st.authorization_ends_at.is_some_and(|end| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(true, |now| now.as_secs() > end)
+            }) {
+                return json!({"jsonrpc":"2.0","id":id,"error":{
+                    "code":-32000,"message":"MCP authorization window expired"
+                }});
+            }
             let name = req["params"]["name"].as_str().unwrap_or("");
             let args = &req["params"]["arguments"];
             json!({"content":[{"type":"text","text":call_tool(st, name, args).await.to_string()}]})
@@ -427,6 +439,7 @@ mod tests {
             jobs: Mutex::new(VecDeque::new()),
             results: Mutex::default(),
             token: Some("test-token".into()),
+            authorization_ends_at: None,
         }
     }
 
@@ -443,6 +456,30 @@ mod tests {
         })
         .await
         .expect("server must answer without waiting for more bytes")
+    }
+
+    #[tokio::test]
+    async fn expired_authorization_rejects_tool_calls() {
+        let mut st = state();
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"aegis_scope_check","arguments":{"host":"example.test"}
+        }});
+        let body = body.to_string();
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\nAuthorization: Bearer test-token\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let response = exchange(&st, &request).await;
+        assert!(response.contains(r#""result":{"content":"#));
+        st.authorization_ends_at = Some(0);
+        let response = exchange(&st, &request).await;
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        let reply: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            reply["error"]["message"],
+            "MCP authorization window expired"
+        );
+        assert!(reply.get("result").is_none());
     }
 
     #[tokio::test]
