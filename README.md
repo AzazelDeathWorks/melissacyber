@@ -15,9 +15,8 @@ Bring your own models: OpenAI, Anthropic, Gemini, OpenRouter, or any OpenAI-comp
 ```bash
 aegis init                       # scope + RoE wizard
 aegis run --mode red             # autonomous pentest
-aegis run --mode blue            # patch -> retest -> detection -> replay
+aegis run --mode blue            # detection replay + remediation advisories
 aegis run --mode purple          # attacker vs defender coevolution
-aegis bench --suite cybench      # measure it against public benchmarks
 aegis serve --mcp                # expose the harness to other agents
 ```
 
