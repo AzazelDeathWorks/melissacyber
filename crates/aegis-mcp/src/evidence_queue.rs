@@ -20,8 +20,15 @@ pub struct EvidenceJob {
 
 pub struct EvidenceQueue(Mutex<Connection>);
 
+#[derive(Clone, Copy)]
+pub enum EvidenceAccess {
+    Operator,
+    Worker(Uuid),
+}
+
 type Reply = (&'static str, Value);
 const BAD: Reply = ("400 Bad Request", Value::Null);
+const FORBIDDEN: Reply = ("403 Forbidden", Value::Null);
 
 impl EvidenceQueue {
     pub fn open(path: &Path) -> Result<Self> {
@@ -36,7 +43,25 @@ impl EvidenceQueue {
         Ok(Self(Mutex::new(db)))
     }
 
-    pub fn dispatch(&self, route: &str, body: &[u8], now: i64) -> Result<Reply> {
+    pub fn dispatch(
+        &self,
+        access: EvidenceAccess,
+        route: &str,
+        body: &[u8],
+        now: i64,
+    ) -> Result<Reply> {
+        match (access, route) {
+            (EvidenceAccess::Operator, "POST /results") => return Ok(FORBIDDEN),
+            (EvidenceAccess::Operator, route) if route.starts_with("GET /jobs/") => {
+                return Ok(FORBIDDEN);
+            }
+            (EvidenceAccess::Worker(_), route)
+                if route != "POST /results" && !route.starts_with("GET /jobs/") =>
+            {
+                return Ok(FORBIDDEN);
+            }
+            _ => {}
+        }
         let mut db = self
             .0
             .lock()
@@ -98,6 +123,9 @@ impl EvidenceQueue {
                 let Ok(engagement) = Uuid::parse_str(&route["GET /jobs/".len()..]) else {
                     return Ok(BAD);
                 };
+                if !matches!(access, EvidenceAccess::Worker(bound) if bound == engagement) {
+                    return Ok(FORBIDDEN);
+                }
                 let item: Option<(String, String)> = tx
                     .query_row(
                         "SELECT id,job FROM evidence_jobs
@@ -142,6 +170,12 @@ impl EvidenceQueue {
                 if result_id != id {
                     return Ok(BAD);
                 }
+                let EvidenceAccess::Worker(engagement) = access else {
+                    return Ok(FORBIDDEN);
+                };
+                if parse_id("engagement_id") != Some(engagement) {
+                    return Ok(FORBIDDEN);
+                }
                 let record: Option<(String, Option<String>, Option<i64>, String)> = tx
                     .query_row(
                         "SELECT state,lease,until_ms,job FROM evidence_jobs WHERE id=?",
@@ -149,18 +183,26 @@ impl EvidenceQueue {
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                     )
                     .optional()?;
+                let job = record
+                    .as_ref()
+                    .map(|(_, _, _, job)| serde_json::from_str::<EvidenceJob>(job))
+                    .transpose()?;
+                if job
+                    .as_ref()
+                    .is_some_and(|job| job.engagement_id != engagement)
+                {
+                    return Ok(FORBIDDEN);
+                }
                 let receipt = json!({"stored":false,"discarded":true,"job_id":id,"lease_id":lease});
-                match record {
-                    Some((state, owner, until, job))
+                match (record, job) {
+                    (Some((state, owner, until, _)), Some(job))
                         if owner == Some(lease.to_string())
                             && state == "leased"
                             && until.is_some_and(|t| t > now) =>
                     {
-                        let job: EvidenceJob = serde_json::from_str(&job)?;
                         let result = match data["status"].as_str() {
                             Some("integrity_checked")
-                                if data["engagement_id"] == json!(job.engagement_id)
-                                    && data["authorization_sha256"] == job.authorization_sha256
+                                if data["authorization_sha256"] == job.authorization_sha256
                                     && data["manifest_sha256"].as_str().is_some_and(|s| {
                                         s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
                                     }) =>
@@ -230,8 +272,14 @@ mod tests {
         json!({"job_id":Uuid::new_v4(),"engagement_id":Uuid::new_v4(),"operation":"verify_evidence","protocol_version":1,"deadline_unix_ms":12000,"authorization_sha256":"c".repeat(64)})
     }
     fn send(queue: &EvidenceQueue, route: &str, body: &Value, t: i64) -> Reply {
+        let worker = route.strip_prefix("GET /jobs/").or_else(|| {
+            (route == "POST /results").then(|| body["engagement_id"].as_str().unwrap())
+        });
+        let access = worker.map_or(EvidenceAccess::Operator, |id| {
+            EvidenceAccess::Worker(Uuid::parse_str(id).unwrap())
+        });
         queue
-            .dispatch(route, &serde_json::to_vec(body).unwrap(), t)
+            .dispatch(access, route, &serde_json::to_vec(body).unwrap(), t)
             .unwrap()
     }
     fn fetch(q: &EvidenceQueue, j: &Value, t: i64) -> Reply {
@@ -393,6 +441,9 @@ mod tests {
         q.0.lock().unwrap().execute_batch("CREATE TRIGGER fault BEFORE UPDATE OF result ON evidence_jobs BEGIN SELECT RAISE(ABORT,'disk failure'); END;").unwrap();
         assert!(q
             .dispatch(
+                EvidenceAccess::Worker(
+                    Uuid::parse_str(j["engagement_id"].as_str().unwrap()).unwrap()
+                ),
                 "POST /results",
                 &serde_json::to_vec(&outcome(&lease)).unwrap(),
                 2

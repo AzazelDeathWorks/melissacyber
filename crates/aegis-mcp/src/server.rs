@@ -22,6 +22,8 @@ use tokio::time::{timeout_at, Duration, Instant};
 use tracing::info;
 use uuid::Uuid;
 
+use crate::evidence_queue::{EvidenceAccess, EvidenceQueue};
+
 pub struct McpState {
     pub allow: Allowlist,
     pub validators: Arc<ValidatorRegistry>,
@@ -151,10 +153,10 @@ const MAX_RESULT_RECEIPTS: usize = 4096;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const BAD_REQUEST: &str = "400 Bad Request";
 
-async fn read_head(
+async fn read_head<T>(
     sock: &mut BufReader<impl AsyncRead + Unpin>,
-    token: Option<&str>,
-) -> Result<(String, usize), &'static str> {
+    authenticate: impl FnOnce(Option<&str>) -> Option<T>,
+) -> Result<(String, usize, T), &'static str> {
     let mut limited = sock.take(MAX_HEADER_BYTES as u64 + 1);
     let mut head = Vec::new();
     loop {
@@ -205,12 +207,9 @@ async fn read_head(
     if content_length > MAX_BODY_BYTES {
         return Err("413 Payload Too Large");
     }
-    if token
-        .is_some_and(|token| authorization.and_then(|v| v.strip_prefix("Bearer ")) != Some(token))
-    {
-        return Err("401 Unauthorized");
-    }
-    Ok((format!("{method} {path}"), content_length))
+    let access = authenticate(authorization.and_then(|value| value.strip_prefix("Bearer ")))
+        .ok_or("401 Unauthorized")?;
+    Ok((format!("{method} {path}"), content_length, access))
 }
 
 pub async fn serve(state: Arc<McpState>, bind: SocketAddr) -> anyhow::Result<()> {
@@ -224,72 +223,92 @@ pub async fn serve(state: Arc<McpState>, bind: SocketAddr) -> anyhow::Result<()>
 }
 
 async fn serve_connection(sock: impl AsyncRead + AsyncWrite + Unpin, st: &McpState) {
-    connection(sock, st.token.as_deref(), |path, body| async move {
-        dispatch(st, &path, &body).await
-    })
+    connection(
+        sock,
+        |bearer| (st.token.is_none() || st.token.as_deref() == bearer).then_some(()),
+        |(), path, body| async move { dispatch(st, &path, &body).await },
+    )
     .await
 }
 
 pub async fn serve_evidence(
-    queue: Arc<crate::evidence_queue::EvidenceQueue>,
+    queue: Arc<EvidenceQueue>,
     bind: SocketAddr,
-    token: String,
+    operator_token: String,
+    worker_token: String,
+    worker_engagement: Uuid,
 ) -> anyhow::Result<()> {
+    let valid_token =
+        |token: &str| !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic());
     anyhow::ensure!(
-        bind.ip().is_loopback() && !token.trim().is_empty(),
-        "evidence controller requires loopback and a token"
+        bind.ip().is_loopback()
+            && valid_token(&operator_token)
+            && valid_token(&worker_token)
+            && operator_token != worker_token
+            && !worker_engagement.is_nil(),
+        "evidence controller requires loopback, distinct bearer tokens and a worker engagement"
     );
     let listener = TcpListener::bind(bind).await?;
     println!("evidence-controller {}", listener.local_addr()?);
-    let token = Arc::new(token);
+    let tokens = Arc::new((operator_token, worker_token));
     let slots = Arc::new(tokio::sync::Semaphore::new(32));
     loop {
         let slot = slots.clone().acquire_owned().await?;
         let (sock, _) = listener.accept().await?;
-        let (q, token) = (queue.clone(), token.clone());
+        let (q, tokens) = (queue.clone(), tokens.clone());
         tokio::spawn(async move {
             let _slot = slot;
-            connection(sock, Some(token.as_str()), |path, body| async move {
-                let result = tokio::task::spawn_blocking(move || {
-                    q.dispatch(&path, &body, crate::evidence_queue::now_ms()?)
-                })
-                .await;
-                match result {
-                    Ok(Ok((status, value))) => (
-                        status,
-                        if value.is_null() {
-                            String::new()
-                        } else {
-                            value.to_string()
-                        },
-                    ),
-                    _ => ("503 Service Unavailable", String::new()),
-                }
-            })
+            connection(
+                sock,
+                |bearer| match bearer {
+                    Some(token) if token == tokens.0 => Some(EvidenceAccess::Operator),
+                    Some(token) if token == tokens.1 => {
+                        Some(EvidenceAccess::Worker(worker_engagement))
+                    }
+                    _ => None,
+                },
+                |access, path, body| async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        q.dispatch(access, &path, &body, crate::evidence_queue::now_ms()?)
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok((status, value))) => (
+                            status,
+                            if value.is_null() {
+                                String::new()
+                            } else {
+                                value.to_string()
+                            },
+                        ),
+                        _ => ("503 Service Unavailable", String::new()),
+                    }
+                },
+            )
             .await;
         });
     }
 }
 
-async fn connection<F, Fut>(
+async fn connection<T, F, Fut>(
     sock: impl AsyncRead + AsyncWrite + Unpin,
-    token: Option<&str>,
+    authenticate: impl FnOnce(Option<&str>) -> Option<T>,
     dispatch: F,
 ) where
-    F: FnOnce(String, Vec<u8>) -> Fut,
+    F: FnOnce(T, String, Vec<u8>) -> Fut,
     Fut: std::future::Future<Output = (&'static str, String)>,
 {
     let mut sock = BufReader::new(sock);
     let deadline = Instant::now() + READ_TIMEOUT;
     let request = timeout_at(deadline, async {
-        let (path, len) = read_head(&mut sock, token).await?;
+        let (path, len, access) = read_head(&mut sock, authenticate).await?;
         let mut body = vec![0; len];
         sock.read_exact(&mut body).await.map_err(|_| BAD_REQUEST)?;
-        Ok((path, body))
+        Ok((access, path, body))
     })
     .await;
     let (status, out) = match request {
-        Ok(Ok((path, body))) => dispatch(path, body).await,
+        Ok(Ok((access, path, body))) => dispatch(access, path, body).await,
         Ok(Err(status)) => (status, String::new()),
         Err(_) => ("408 Request Timeout", String::new()),
     };

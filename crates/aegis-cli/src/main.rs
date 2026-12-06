@@ -99,14 +99,17 @@ enum Cmd {
         #[arg(long)]
         mcp: bool,
         /// Durable controller for offline evidence verification jobs.
-        #[arg(long, conflicts_with = "mcp", requires = "token")]
+        #[arg(long, conflicts_with = "mcp", requires_all = ["token", "worker_engagement"])]
         evidence_queue: Option<PathBuf>,
+        /// Engagement authorized by AEGIS_EVIDENCE_WORKER_TOKEN on an evidence controller.
+        #[arg(long, requires = "evidence_queue")]
+        worker_engagement: Option<uuid::Uuid>,
         #[arg(long, default_value_t = 7420)]
         port: u16,
         /// Bind address (default 127.0.0.1 — auth token required for 0.0.0.0).
         #[arg(long, default_value = "127.0.0.1")]
         bind: String,
-        /// Bearer token clients must send (required when binding non-local).
+        /// Operator bearer for evidence mode; client bearer for legacy MCP.
         #[arg(long)]
         token: Option<String>,
     },
@@ -324,6 +327,7 @@ async fn run_cli() -> anyhow::Result<()> {
         }
         Cmd::Serve {
             evidence_queue: Some(path),
+            worker_engagement,
             port,
             bind,
             token,
@@ -334,11 +338,15 @@ async fn run_cli() -> anyhow::Result<()> {
                 addr.ip().is_loopback(),
                 "evidence queue must bind to loopback"
             );
+            let worker_token = std::env::var("AEGIS_EVIDENCE_WORKER_TOKEN")
+                .map_err(|_| anyhow::anyhow!("AEGIS_EVIDENCE_WORKER_TOKEN is required"))?;
             let queue = aegis_mcp::evidence_queue::EvidenceQueue::open(&path)?;
             aegis_mcp::server::serve_evidence(
                 std::sync::Arc::new(queue),
                 addr,
                 token.expect("required by clap"),
+                worker_token,
+                worker_engagement.expect("required by clap"),
             )
             .await?;
         }
@@ -348,6 +356,7 @@ async fn run_cli() -> anyhow::Result<()> {
             port,
             bind,
             token,
+            ..
         } => run_pipeline::serve(port, mcp, &bind, token).await?,
         Cmd::Worker {
             controller,

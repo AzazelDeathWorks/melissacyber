@@ -879,7 +879,7 @@ pub async fn worker_with_permit(
                     Ok(v) => v,
                     Err(e) => json!({"status": "error", "error": e.to_string()}),
                 };
-                if permit.is_some() {
+                if let Some(permit) = &permit {
                     if let (Some(id), Some(lease)) = (
                         job["job_id"]
                             .as_str()
@@ -891,6 +891,7 @@ pub async fn worker_with_permit(
                         outcome["job_id"] = json!(id);
                         outcome["result_id"] = json!(id);
                         outcome["lease_id"] = json!(lease);
+                        outcome["engagement_id"] = json!(permit.engagement_id());
                     }
                 }
                 client

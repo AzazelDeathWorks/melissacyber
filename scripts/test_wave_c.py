@@ -21,6 +21,7 @@ from wave_c import ROOT, FIXTURE, capture, command
 
 CLI = Path(os.environ.get("AEGIS_TEST_CLI", ROOT / "target/debug/aegis-cli")).resolve()
 TOKEN = "synthetic-controller-token"
+WORKER_TOKEN = "synthetic-evidence-worker-token"
 
 
 @contextlib.contextmanager
@@ -135,14 +136,16 @@ class DefensiveCLI(unittest.TestCase):
 
     def test_process_crashes_reassign_a_committed_lease(self):
         db=self.out/"crash.sqlite"
-        server_args=["serve","--evidence-queue",db,"--port","0","--token",TOKEN]
+        server_args=["serve","--evidence-queue",db,"--port","0","--token",TOKEN,
+                     "--worker-engagement",self.obs["engagement_id"]]
+        server_env=dict(os.environ,AEGIS_EVIDENCE_WORKER_TOKEN=WORKER_TOKEN)
         def port_of(proc):
             self.assertTrue(select.select([proc.stdout],[],[],5)[0],"controller startup timed out")
             return int(proc.stdout.readline().decode().strip().rsplit(":",1)[1])
-        def call(port,method,path,obj=None):
+        def call(port,method,path,obj=None,token=TOKEN):
             conn=http.client.HTTPConnection("127.0.0.1",port,timeout=3)
             try:
-                conn.request(method,path,None if obj is None else json.dumps(obj),{"Authorization":"Bearer "+TOKEN})
+                conn.request(method,path,None if obj is None else json.dumps(obj),{"Authorization":"Bearer "+token})
                 response=conn.getresponse()
                 self.assertEqual(response.status,200)
                 return json.loads(response.read())
@@ -150,11 +153,11 @@ class DefensiveCLI(unittest.TestCase):
                 conn.close()
         def worker(port):
             return process(["worker","--controller",f"http://127.0.0.1:{port}","--scope",self.scope,
-                            "--evidence-dir",self.bundle],env=dict(os.environ,AEGIS_CONTROLLER_TOKEN=TOKEN))
+                            "--evidence-dir",self.bundle],env=dict(os.environ,AEGIS_CONTROLLER_TOKEN=WORKER_TOKEN))
         j=dict(protocol_version=1,operation="verify_evidence",job_id=str(uuid.uuid4()),
                engagement_id=self.obs["engagement_id"],authorization_sha256=self.obs["authorization_sha256"],
                deadline_unix_ms=int(time.time()*1000)+25000)
-        with process(server_args) as first:
+        with process(server_args, server_env) as first:
             port=port_of(first)
             self.assertEqual(call(port,"POST","/jobs",j),{"queued":True})
             leased=threading.Event()
@@ -162,7 +165,7 @@ class DefensiveCLI(unittest.TestCase):
             class PauseDelivery(http.server.BaseHTTPRequestHandler):
                 def do_GET(self):
                     # Forward to the real controller, then lose the connection after its lease commits.
-                    original=call(port,"GET",self.path)
+                    original=call(port,"GET",self.path,token=WORKER_TOKEN)
                     if original["job_id"]==j["job_id"] and original.get("lease_id"):
                         leased.set()
                     release.wait(5)
@@ -181,7 +184,7 @@ class DefensiveCLI(unittest.TestCase):
                     self.assertFalse(thread.is_alive())
             first.kill()
             first.wait(timeout=3)
-        with process(server_args) as recovered:
+        with process(server_args, server_env) as recovered:
             port=port_of(recovered)
             with worker(port):
                 until=time.monotonic()+9
@@ -199,7 +202,8 @@ class DefensiveCLI(unittest.TestCase):
         path = self.out / "worker-copy"
         shutil.copytree(self.bundle, path)
         with process(["serve", "--evidence-queue", self.out / "worker.sqlite", "--port", "0",
-                      "--token", TOKEN]) as ctl:
+                      "--token", TOKEN, "--worker-engagement", self.obs["engagement_id"]],
+                     dict(os.environ, AEGIS_EVIDENCE_WORKER_TOKEN=WORKER_TOKEN)) as ctl:
             self.assertTrue(select.select([ctl.stdout], [], [], 5)[0], "controller startup timed out")
             line = ctl.stdout.readline().decode().strip()
             self.assertTrue(line.startswith("evidence-controller 127.0.0.1:"), line)
@@ -222,6 +226,26 @@ class DefensiveCLI(unittest.TestCase):
             self.assertEqual(request("POST", "/jobs", job, token="wrong")[0], 401)
             self.assertEqual(request("GET", "/jobs")[0], 204)
             self.assertEqual(request("POST", "/jobs", dict(job, command="untrusted"))[0], 400)
+            other = dict(job, job_id=str(uuid.uuid4()), engagement_id=str(uuid.uuid4()))
+            self.assertEqual(request("POST", "/jobs", other)[0], 200)
+            wrong_outcome = dict(job_id=other["job_id"], result_id=other["job_id"],
+                                 lease_id=str(uuid.uuid4()), status="error")
+            for method, route, data in (
+                ("GET", f"/jobs/{other['engagement_id']}", None),
+                ("GET", "/jobs", None),
+                ("POST", "/jobs", other),
+                ("POST", "/jobs/cancel", other["job_id"]),
+                ("GET", "/results", None),
+                ("GET", "/results/list", None),
+                ("POST", "/results/ack", [other["job_id"]]),
+                ("POST", "/results", wrong_outcome),
+                ("POST", "/results", dict(wrong_outcome, engagement_id=other["engagement_id"])),
+                ("POST", "/results", dict(wrong_outcome, engagement_id=job["engagement_id"])),
+            ):
+                self.assertEqual(request(method, route, data, token=WORKER_TOKEN)[0], 403)
+            self.assertEqual(request("GET", f"/jobs/{job['engagement_id']}")[0], 403)
+            self.assertEqual(request("POST", "/results", wrong_outcome)[0], 403)
+            self.assertEqual(request("POST", "/jobs/cancel", other["job_id"])[1], {"cancelled": 1})
             bad = dict(job, authorization_sha256="0"*64, job_id=str(uuid.uuid4()))
             for j in (job, job, bad):
                 self.assertEqual(request("POST", "/jobs", j)[0], 200)
@@ -234,7 +258,7 @@ class DefensiveCLI(unittest.TestCase):
                         return results
                     time.sleep(.025)
                 self.fail("worker outcomes did not arrive")
-            env = dict(os.environ, AEGIS_CONTROLLER_TOKEN=TOKEN)
+            env = dict(os.environ, AEGIS_CONTROLLER_TOKEN=WORKER_TOKEN)
             args = ["worker", "--controller", f"http://127.0.0.1:{port}",
                     "--scope", self.scope, "--evidence-dir", path]
             with process(args, env):
