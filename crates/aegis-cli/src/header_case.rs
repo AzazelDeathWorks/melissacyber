@@ -15,6 +15,16 @@ pub fn timestamp() -> Result<u64> {
         .try_into()?)
 }
 
+fn fixture_port(value: &str) -> Result<u16> {
+    let raw = value
+        .strip_prefix("http://127.0.0.1:")
+        .context("expected exact IPv4 loopback HTTP origin with an explicit port")?;
+    let raw = raw.strip_suffix('/').unwrap_or(raw);
+    let port: u16 = raw.parse().context("invalid fixture port")?;
+    ensure!(port > 0 && raw == port.to_string(), "invalid fixture port");
+    Ok(port)
+}
+
 pub async fn run(scope_path: &Path, out: &Path, timeout_secs: u64) -> Result<()> {
     let scope_bytes = std::fs::read(scope_path)?;
     let scope: Scope = serde_yaml::from_slice(&scope_bytes)?;
@@ -31,13 +41,8 @@ pub async fn run(scope_path: &Path, out: &Path, timeout_secs: u64) -> Result<()>
         matches!(fixture.kind, TargetKind::WebApp),
         "expected web_app scope"
     );
-    let url = reqwest::Url::parse(&fixture.value)?;
-    let port = url.port().context("explicit fixture port required")?;
+    let port = fixture_port(&fixture.value)?;
     let origin = format!("http://127.0.0.1:{port}");
-    ensure!(
-        port > 0 && (fixture.value == origin || fixture.value == format!("{origin}/")),
-        "expected exact IPv4 loopback HTTP origin"
-    );
     ensure!(
         Allowlist::new(&scope.egress_allow).allows("127.0.0.1"),
         "scope prohibits fixture"
@@ -83,4 +88,30 @@ pub async fn run(scope_path: &Path, out: &Path, timeout_secs: u64) -> Result<()>
     bundle::publish(out, &obs)?;
     println!("{CASE} completed, evidence at {}", out.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixture_port;
+
+    #[test]
+    fn fixture_origin_requires_a_literal_loopback_and_explicit_port() {
+        assert_eq!(fixture_port("http://127.0.0.1:80").unwrap(), 80);
+        assert_eq!(fixture_port("http://127.0.0.1:80/").unwrap(), 80);
+        assert_eq!(fixture_port("http://127.0.0.1:65535").unwrap(), 65535);
+        for invalid in [
+            "http://127.0.0.1",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:080",
+            "http://127.0.0.1:65536",
+            "http://127.0.0.1:80/catalog",
+            "http://127.0.0.1:80/?x=1",
+            "http://127.0.0.1:80@localhost",
+            "http://localhost:80",
+            "http://[::1]:80",
+            "https://127.0.0.1:80",
+        ] {
+            assert!(fixture_port(invalid).is_err(), "{invalid}");
+        }
+    }
 }
