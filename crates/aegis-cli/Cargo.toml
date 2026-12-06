@@ -3,7 +3,7 @@
         description = "melissacyber CLI: init/run/copilot/serve/worker/bench/replay/report/pack/arena/watch"
         version.workspace = true
         edition.workspace = true
-rust-version = "1.89"
+rust-version.workspace = true
         license.workspace = true
         authors.workspace = true
         repository.workspace = true
