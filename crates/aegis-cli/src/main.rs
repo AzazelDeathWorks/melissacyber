@@ -240,11 +240,9 @@ async fn run_cli() -> anyhow::Result<()> {
                 dir.join(format!("pending-{id}.json")).is_file(),
                 "unknown approval request"
             );
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(dir.join(format!("{id}.decision")))?;
-            f.write_all(decision.as_bytes())?;
+            let mut pending = tempfile::NamedTempFile::new_in(&dir)?;
+            pending.write_all(decision.as_bytes())?;
+            pending.persist_noclobber(dir.join(format!("{id}.decision")))?;
             println!("{decision}: {id}");
         }
         Cmd::ProposePatch {
