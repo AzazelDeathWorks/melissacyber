@@ -269,7 +269,7 @@ pub async fn serve_evidence(
                 },
                 |access, path, body| async move {
                     let result = tokio::task::spawn_blocking(move || {
-                        q.dispatch(access, &path, &body, crate::evidence_queue::now_ms()?)
+                        q.dispatch(access, &path, &body, crate::evidence_queue::now_ms)
                     })
                     .await;
                     match result {

@@ -75,7 +75,7 @@ impl EvidenceQueue {
         access: EvidenceAccess,
         route: &str,
         body: &[u8],
-        now: i64,
+        clock: impl FnOnce() -> Result<i64>,
     ) -> Result<Reply> {
         match (access, route) {
             (EvidenceAccess::Operator, "POST /results") => return Ok(FORBIDDEN),
@@ -94,6 +94,7 @@ impl EvidenceQueue {
             .lock()
             .map_err(|_| anyhow::anyhow!("database lock failed"))?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = clock()?;
         // Dead leases can be reassigned. Completed, unacknowledged outcomes persist.
         tx.execute(
             "DELETE FROM evidence_jobs WHERE deadline<=? AND state IN ('acked','cancelled')",
@@ -324,7 +325,7 @@ mod tests {
             EvidenceAccess::Worker(Uuid::parse_str(id).unwrap())
         });
         queue
-            .dispatch(access, route, &serde_json::to_vec(body).unwrap(), t)
+            .dispatch(access, route, &serde_json::to_vec(body).unwrap(), || Ok(t))
             .unwrap()
     }
     fn fetch(q: &EvidenceQueue, j: &Value, t: i64) -> Reply {
@@ -518,6 +519,57 @@ mod tests {
         );
     }
     #[test]
+    fn contention_cannot_commit_a_result_after_its_deadline() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.sqlite");
+        let q = EvidenceQueue::open(&path).unwrap();
+        q.0.lock()
+            .unwrap()
+            .busy_timeout(Duration::from_secs(5))
+            .unwrap();
+        let mut j = job();
+        j["deadline_unix_ms"] = json!(2_000);
+        assert_eq!(send(&q, "POST /jobs", &j, 0).0, "200 OK");
+        let lease = fetch(&q, &j, 1).1;
+        let payload = serde_json::to_vec(&outcome(&lease)).unwrap();
+        let engagement = Uuid::parse_str(j["engagement_id"].as_str().unwrap()).unwrap();
+        let now = AtomicI64::new(1_000);
+        let mut blocker = Connection::open(&path).unwrap();
+        let held = blocker
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let reply = std::thread::scope(|s| {
+            let worker = s.spawn(|| {
+                q.dispatch(
+                    EvidenceAccess::Worker(engagement),
+                    "POST /results",
+                    &payload,
+                    || Ok(now.load(Ordering::SeqCst)),
+                )
+                .unwrap()
+            });
+            let limit = Instant::now() + Duration::from_secs(2);
+            while q.0.try_lock().is_ok() {
+                assert!(
+                    Instant::now() < limit,
+                    "worker did not reach the database lock"
+                );
+                std::thread::yield_now();
+            }
+            now.store(4_000, Ordering::SeqCst);
+            held.commit().unwrap();
+            worker.join().unwrap()
+        });
+        assert_eq!(reply.1["discarded"], true);
+        let pending = send(&q, "GET /results", &Value::Null, 4_000).1;
+        assert_eq!(pending.as_array().unwrap().len(), 1);
+        assert_eq!(pending[0]["status"], "expired");
+    }
+
+    #[test]
     fn storage_failure_rolls_back_the_result() {
         let q = EvidenceQueue::open(Path::new(":memory:")).unwrap();
         let j = job();
@@ -531,7 +583,7 @@ mod tests {
                 ),
                 "POST /results",
                 &serde_json::to_vec(&outcome(&lease)).unwrap(),
-                2
+                || Ok(2)
             )
             .is_err());
         q.0.lock()
