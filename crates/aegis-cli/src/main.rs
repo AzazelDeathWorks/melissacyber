@@ -218,11 +218,21 @@ fn main() -> anyhow::Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__verify_snapshot")) {
         return aegis_cli::evidence_worker::verify_in_child();
     }
-    run_cli()
+    #[cfg(unix)]
+    let umask = unsafe {
+        // SAFETY: The process is still single-threaded, before the Tokio runtime.
+        let mask = libc::umask(0);
+        libc::umask(mask);
+        mask
+    };
+    run_cli(
+        #[cfg(unix)]
+        umask,
+    )
 }
 
 #[tokio::main]
-async fn run_cli() -> anyhow::Result<()> {
+async fn run_cli(#[cfg(unix)] umask: libc::mode_t) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -247,7 +257,7 @@ async fn run_cli() -> anyhow::Result<()> {
                 use std::os::unix::fs::PermissionsExt;
                 pending
                     .as_file()
-                    .set_permissions(std::fs::Permissions::from_mode(0o644))?;
+                    .set_permissions(std::fs::Permissions::from_mode(0o644 & !(umask as u32)))?;
             }
             pending.persist_noclobber(dir.join(format!("{id}.decision")))?;
             println!("{decision}: {id}");
