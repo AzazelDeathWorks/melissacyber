@@ -328,7 +328,10 @@ impl CompiledRule {
                 && event.method.len() <= 32
                 && (100..=599).contains(&event.status)
                 && !event.method.is_empty()
-                && event.method.bytes().all(|b| b.is_ascii_uppercase())
+                && event
+                    .method
+                    .bytes()
+                    .all(|b| { b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b) })
                 && event.request_target.starts_with('/')
                 && !event.request_target.contains('#')
                 && !event.request_target.bytes().any(|b| b.is_ascii_control()),

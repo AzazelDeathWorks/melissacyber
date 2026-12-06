@@ -1,4 +1,4 @@
-use aegis_blue::matcher::{Sigma, Suricata, WebEvent};
+use aegis_blue::matcher::{CompiledRule, Sigma, Suricata, WebEvent};
 fn event() -> WebEvent {
     WebEvent {
         method: "GET".into(),
@@ -8,6 +8,20 @@ fn event() -> WebEvent {
     }
 }
 const RULE:&str="logsource: {category: webserver}\ndetection:\n  route: {cs-uri-stem: /catalog}\n  query: {cs-uri-query|contains: tea}\n  protected: {nosniff: true}\n  condition: route and query or not protected\n";
+
+#[test]
+fn replay_requires_an_http_method_token() {
+    let rule = CompiledRule::Sigma(Sigma::parse(RULE).unwrap());
+    let mut e = event();
+    for valid in ["VERSION-CONTROL", "Ext2", "!#$%&'*+-.^_`|~"] {
+        e.method = valid.into();
+        assert!(rule.evaluate(&e).unwrap().matched);
+    }
+    for invalid in ["", "BAD METHOD", "BAD/METHOD", "GET\n", "GÉT"] {
+        e.method = invalid.into();
+        assert!(rule.evaluate(&e).is_err());
+    }
+}
 #[test]
 fn boolean_truth_table_and_field_boundaries() {
     let r = Sigma::parse(RULE).unwrap();
