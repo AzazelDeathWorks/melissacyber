@@ -240,14 +240,15 @@ async fn run_cli() -> anyhow::Result<()> {
                 dir.join(format!("pending-{id}.json")).is_file(),
                 "unknown approval request"
             );
-            let mut temp = tempfile::Builder::new();
+            let mut pending = tempfile::NamedTempFile::new_in(&dir)?;
+            pending.write_all(decision.as_bytes())?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                temp.permissions(std::fs::Permissions::from_mode(0o666));
+                pending
+                    .as_file()
+                    .set_permissions(std::fs::Permissions::from_mode(0o644))?;
             }
-            let mut pending = temp.tempfile_in(&dir)?;
-            pending.write_all(decision.as_bytes())?;
             pending.persist_noclobber(dir.join(format!("{id}.decision")))?;
             println!("{decision}: {id}");
         }
