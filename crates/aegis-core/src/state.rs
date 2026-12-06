@@ -65,7 +65,9 @@ pub fn encode_state(
 
     // endpoint coverage from KG + tested set
     for n in kg.nodes().filter(|n| n.kind == NodeKind::Endpoint) {
-        let Some(url) = n.data["url"].as_str() else { continue };
+        let Some(url) = n.data["url"].as_str() else {
+            continue;
+        };
         let entry = out.coverage.entry(url.to_string()).or_default();
         for key in tested {
             // variant::seen_key format: "class|url|param" (lowercased) —
@@ -102,9 +104,12 @@ pub fn render(enc: &StateEncoding) -> String {
 }
 
 pub(crate) fn render_for_solver(enc: &StateEncoding) -> String {
-    render_with_frontier(enc, enc.frontier.iter().filter(|url| {
-        enc.verified.iter().any(|v| v.contains(url.as_str()))
-    }))
+    render_with_frontier(
+        enc,
+        enc.frontier
+            .iter()
+            .filter(|url| enc.verified.iter().any(|v| v.contains(url.as_str()))),
+    )
 }
 
 fn render_with_frontier<'a>(
@@ -160,7 +165,9 @@ mod tests {
         assert_eq!(enc.frontier, [url]);
         assert!(render(&enc).contains(url));
         assert!(!render_for_solver(&enc).contains(url));
-        assert!(encode_state(&kg, &Default::default(), &[], 0).frontier.is_empty());
+        assert!(encode_state(&kg, &Default::default(), &[], 0)
+            .frontier
+            .is_empty());
     }
 
     #[test]
@@ -207,11 +214,14 @@ mod tests {
     #[test]
     fn render_stays_compact() {
         let kg = KnowledgeGraph::default();
-        let tested: std::collections::HashSet<String> = (0..200)
-            .map(|i| format!("sqli|http://t/e{i}|p"))
-            .collect();
+        let tested: std::collections::HashSet<String> =
+            (0..200).map(|i| format!("sqli|http://t/e{i}|p")).collect();
         let enc = encode_state(&kg, &tested, &[], 10);
         let r = render(&enc);
-        assert!(r.len() < 4096, "digest must stay prompt-sized, got {}", r.len());
+        assert!(
+            r.len() < 4096,
+            "digest must stay prompt-sized, got {}",
+            r.len()
+        );
     }
 }

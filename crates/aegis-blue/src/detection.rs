@@ -126,9 +126,20 @@ fn sigma_escape(value: &str) -> String {
         .replace('?', "\\?")
 }
 
+fn rule_id(f: &Finding, format: &[u8]) -> Uuid {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(f.id.as_bytes());
+    hash.update(format);
+    let bytes: [u8; 32] = hash.finalize().into();
+    let mut id = [0; 16];
+    id.copy_from_slice(&bytes[..16]);
+    uuid::Builder::from_custom_bytes(id).into_uuid()
+}
+
 pub fn sigma_for(f: &Finding) -> Result<DetectionRule> {
     with_recorded_request(f, |request| {
-        let id = Uuid::new_v4();
+        let id = rule_id(f, b"sigma");
         let attck = vec![technique(f.class).to_string()];
         let (signature, first) = query_signature(f, request)?;
         let (query_field, signature) = if first {
@@ -140,7 +151,7 @@ pub fn sigma_for(f: &Finding) -> Result<DetectionRule> {
             "title": format!("melissacyber {:?} on {}", f.class, request.path()),
             "id": id,
             "status": "experimental",
-            "description": format!("Auto-generated from verified finding — {}", f.title),
+            "description": "Generated from recorded HTTP request fields",
             "logsource": {"category": "webserver"},
             "detection": {
                 "selection": {
@@ -187,7 +198,7 @@ pub fn suricata_for(f: &Finding) -> Result<DetectionRule> {
             "alert http any any -> any any (msg:\"melissacyber finding\"; flow:established,to_server; http.uri.raw; {contents} sid:{sid}; rev:1;)"
         );
         Ok(DetectionRule {
-            id: Uuid::new_v4(),
+            id: rule_id(f, b"suricata"),
             finding_id: f.id,
             format: RuleFormat::Suricata,
             attck: vec![technique(f.class).to_string()],

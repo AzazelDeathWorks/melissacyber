@@ -20,10 +20,12 @@ tokio::task_local! {
 }
 
 pub async fn observe_retest<T>(retest: impl std::future::Future<Output = T>) -> (T, RetestProbes) {
-    RETEST_PROBES.scope(Cell::new(RetestProbes::default()), async {
-        let verdict = retest.await;
-        (verdict, RETEST_PROBES.with(Cell::get))
-    }).await
+    RETEST_PROBES
+        .scope(Cell::new(RetestProbes::default()), async {
+            let verdict = retest.await;
+            (verdict, RETEST_PROBES.with(Cell::get))
+        })
+        .await
 }
 
 fn record_probe(result: &anyhow::Result<ProbeResponse>) {
@@ -121,7 +123,9 @@ impl ProbeClient {
         headers: &[(String, String)],
         body: Option<String>,
     ) -> anyhow::Result<ProbeResponse> {
-        let result = self.send_nofollow_inner(method, url, params, headers, body).await;
+        let result = self
+            .send_nofollow_inner(method, url, params, headers, body)
+            .await;
         record_probe(&result);
         result
     }
@@ -218,15 +222,16 @@ impl ProbeClient {
             }
             // Post-auth replay: inject stored session cookies when the
             // evidence did not set its own Cookie header.
-            let has_cookie = redirect.forward_header("cookie") && headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("cookie"));
+            let has_cookie = redirect.forward_header("cookie")
+                && headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("cookie"));
             if !has_cookie {
-                if let Some(ck) = self
-                    .session
-                    .as_ref()
-                    .and_then(|s| redirect.stored_cookie(&url, &s.lock().unwrap()).map(str::to_owned))
-                {
+                if let Some(ck) = self.session.as_ref().and_then(|s| {
+                    redirect
+                        .stored_cookie(&url, &s.lock().unwrap())
+                        .map(str::to_owned)
+                }) {
                     req = req.header("cookie", ck);
                 }
             }

@@ -54,8 +54,9 @@ impl RouteSearch {
         } else {
             n.reward / n.attempts as f32
         };
-        let explore =
-            (Self::UCB_C * ((self.total_attempts.max(1) as f32).ln() / (n.attempts + 1) as f32).sqrt()) as f32;
+        let explore = (Self::UCB_C
+            * ((self.total_attempts.max(1) as f32).ln() / (n.attempts + 1) as f32).sqrt())
+            as f32;
         let decay = 0.92f32.powi(n.age as i32);
         (exploit + explore) * decay
     }

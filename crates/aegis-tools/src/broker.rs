@@ -9,6 +9,7 @@
 use crate::spec::{Tool, ToolError, ToolOutput};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -39,16 +40,14 @@ impl ActionClass {
 /// Risk class of each tool — name-based, deterministic.
 pub fn classify(tool_name: &str) -> ActionClass {
     match tool_name {
-        "kg_read" | "kg_write" | "file_read" | "dns_lookup" | "report"
-        | "web_inspect" | "browser" => ActionClass::Passive,
+        "scope_check" | "budget" | "kg_read" | "kg_write" | "file_read" | "dns_lookup"
+        | "report" | "web_inspect" | "browser" => ActionClass::Passive,
         "http_client" | "oob_canary" | "portscan" | "auth_login" | "file_write" => {
             ActionClass::Active
         }
-        "terminal" | "shell" | "tmux" | "define_tool" | "submit_finding" => {
-            ActionClass::ExploitPoc
-        }
+        "terminal" | "shell" | "tmux" | "define_tool" | "submit_finding" => ActionClass::ExploitPoc,
         "spawn_agent" | "gdb_debug" => ActionClass::PostExploit,
-        _ => ActionClass::Active,
+        _ => ActionClass::Admin,
     }
 }
 
@@ -110,7 +109,6 @@ pub struct PolicyBroker {
     pub hitl_dir: Option<PathBuf>,
     /// How long a gated action waits for a human decision (ms).
     pub hitl_timeout_ms: u64,
-    pending_seq: std::sync::atomic::AtomicU64,
 }
 
 impl PolicyBroker {
@@ -135,44 +133,73 @@ impl PolicyBroker {
             approvals_note: "action blocked by policy gate".into(),
             hitl_dir: None,
             hitl_timeout_ms: 180_000,
-            pending_seq: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
     /// Block until a human writes `<id>.decision` in the HITL dir, the kill
     /// switch trips, or the wait times out. Returns true when approved.
-    async fn await_human(&self, role: &str, tool: &str, args: &Value, class: ActionClass) -> bool {
-        let Some(dir) = &self.hitl_dir else { return false };
-        let _ = std::fs::create_dir_all(dir);
-        let id = format!(
-            "{}-{}",
-            HealthMonitor::now_ms(),
-            self.pending_seq.fetch_add(1, Ordering::SeqCst)
-        );
+    async fn await_human(
+        &self,
+        role: &str,
+        tool: &str,
+        args: &Value,
+        class: ActionClass,
+    ) -> Result<bool, ToolError> {
+        let Some(dir) = &self.hitl_dir else {
+            return Ok(false);
+        };
+        if std::fs::create_dir_all(dir).is_err() {
+            return Ok(false);
+        }
+        let id = uuid::Uuid::new_v4().to_string();
         let req_path = dir.join(format!("pending-{id}.json"));
-        let _ = std::fs::write(
-            &req_path,
-            serde_json::to_string_pretty(&serde_json::json!({
-                "id": id, "role": role, "tool": tool,
-                "class": class.name(), "args": args,
-                "decide": format!("aegis gate --dir {} --id {id} [--deny]", dir.display()),
-            }))
-            .unwrap_or_default(),
+        let request =
+            serde_json::json!({"id":id,"role":role,"tool":tool,"class":class.name(),"args":args});
+        if std::fs::write(&req_path, request.to_string()).is_err() {
+            return Ok(false);
+        }
+        eprintln!(
+            "[hitl] PENDING {class:?} {tool} — decide: aegis gate --dir {} --id {id}",
+            dir.display()
         );
-        eprintln!("[hitl] PENDING {class:?} {tool} — decide: aegis gate --dir {} --id {id}", dir.display());
+        let decision_path = dir.join(format!("{id}.decision"));
         let start = std::time::Instant::now();
         loop {
             if self.kill.load(Ordering::SeqCst) {
-                return false;
+                return Ok(false);
             }
-            if let Ok(d) = std::fs::read_to_string(dir.join(format!("{id}.decision"))) {
-                let ok = d.trim().eq_ignore_ascii_case("approve");
-                self.audit(role, tool, class, if ok { "hitl_approved" } else { "hitl_denied" });
-                return ok;
+            match std::fs::read_to_string(&decision_path) {
+                Ok(d) => {
+                    let ok = d.trim().eq_ignore_ascii_case("approve");
+                    self.audit(
+                        role,
+                        tool,
+                        class,
+                        if ok { "hitl_approved" } else { "hitl_denied" },
+                    );
+                    return Ok(ok);
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => {
+                    let message = if error.kind() == ErrorKind::PermissionDenied {
+                        format!(
+                            "approval decision '{}' is unreadable by this account ({error}); ensure the approvals directory is accessible and the decision file is readable by the engagement account",
+                            decision_path.display()
+                        )
+                    } else {
+                        format!(
+                            "could not read approval decision '{}': {error}",
+                            decision_path.display()
+                        )
+                    };
+                    self.audit(role, tool, class, "hitl_read_error");
+                    eprintln!("[hitl] {message}");
+                    return Err(ToolError::Policy(message));
+                }
             }
             if start.elapsed().as_millis() as u64 > self.hitl_timeout_ms {
                 self.audit(role, tool, class, "hitl_timeout");
-                return false;
+                return Ok(false);
             }
             tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         }
@@ -240,7 +267,9 @@ impl PolicyBroker {
         // Phase-1 kill switch: refuse every new action immediately.
         if self.kill.load(Ordering::SeqCst) {
             self.audit(role, &tool.spec().name, class, "killed");
-            return Err(ToolError::Policy(self.approvals_note.clone() + " (kill switch engaged)"));
+            return Err(ToolError::Policy(
+                self.approvals_note.clone() + " (kill switch engaged)",
+            ));
         }
         // Circuit breaker.
         if self.health.circuit_open() {
@@ -250,10 +279,16 @@ impl PolicyBroker {
             ));
         }
         // Approval gate: above auto class needs the destructive opt-in.
-        if class > self.max_auto_class && !(self.allow_destructive && class <= ActionClass::PostExploit) {
+        if class > self.max_auto_class
+            && (self.hitl_dir.is_some()
+                || !(self.allow_destructive && class <= ActionClass::PostExploit))
+        {
             // HITL path: a human can approve elevated actions at runtime.
             if self.hitl_dir.is_some() {
-                if !self.await_human(role, &tool.spec().name, &args, class).await {
+                if !self
+                    .await_human(role, &tool.spec().name, &args, class)
+                    .await?
+                {
                     return Err(ToolError::Policy(format!(
                         "action class '{}' denied by operator",
                         class.name()
@@ -284,5 +319,61 @@ impl PolicyBroker {
             }
         }
         result
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn unreadable_hitl_decision_fails_before_timeout() {
+        let uid = std::process::Command::new("id").arg("-u").output().unwrap();
+        assert!(uid.status.success());
+        if uid.stdout.trim_ascii() == b"0" {
+            eprintln!("skip: root can read files with mode 000");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = PolicyBroker::new(
+            ActionClass::Passive,
+            false,
+            dir.path().join("audit.jsonl"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        broker.hitl_dir = Some(dir.path().to_owned());
+
+        let args = Value::Null;
+        let (result, decision) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                biased;
+                broker.await_human("operator", "http_client", &args, ActionClass::Active),
+                async {
+                    let pending = std::fs::read_dir(dir.path()).unwrap().next().unwrap().unwrap();
+                    let name = pending.file_name().into_string().unwrap();
+                    let id = name.strip_prefix("pending-").unwrap().strip_suffix(".json").unwrap();
+                    let decision = dir.path().join(format!("{id}.decision"));
+                    let mut staged = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+                    std::io::Write::write_all(&mut staged, b"approve").unwrap();
+                    staged.as_file().set_permissions(std::fs::Permissions::from_mode(0o000)).unwrap();
+                    staged.persist_noclobber(&decision).unwrap();
+                    decision
+                }
+            )
+        })
+        .await
+        .expect("broker should fail immediately rather than wait for its decision timeout");
+        let Err(ToolError::Policy(message)) = result else {
+            panic!("expected a decision-read policy error, got {result:?}");
+        };
+        assert!(message.contains(decision.to_str().unwrap()), "{message}");
+        assert!(message.contains("unreadable by this account"), "{message}");
+        assert!(
+            message.contains("readable by the engagement account"),
+            "{message}"
+        );
     }
 }

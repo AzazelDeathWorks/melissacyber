@@ -22,8 +22,14 @@ fn build_provider_parses_specs() {
     // Keyed providers fail closed (Auth) when the env var is absent.
     std::env::remove_var("OPENAI_API_KEY");
     std::env::remove_var("ANTHROPIC_API_KEY");
-    assert!(matches!(build_provider("openai/gpt-4.1"), Err(ProviderError::Auth)));
-    assert!(matches!(build_provider("anthropic/x"), Err(ProviderError::Auth)));
+    assert!(matches!(
+        build_provider("openai/gpt-4.1"),
+        Err(ProviderError::Auth)
+    ));
+    assert!(matches!(
+        build_provider("anthropic/x"),
+        Err(ProviderError::Auth)
+    ));
     assert!(build_provider("bogus").is_err());
     assert!(build_provider("custom|/model").is_err());
 }
@@ -33,7 +39,11 @@ async fn mock_replays_script_then_ends() {
     let p = MockProvider::scripted(vec![Message {
         role: Role::Assistant,
         content: "one".into(),
-        tool_calls: vec![ToolCall { id: "1".into(), name: "t".into(), arguments: serde_json::json!({}) }],
+        tool_calls: vec![ToolCall {
+            id: "1".into(),
+            name: "t".into(),
+            arguments: serde_json::json!({}),
+        }],
         tool_call_id: None,
     }]);
     let c1 = p.complete(&[], &[]).await.unwrap();

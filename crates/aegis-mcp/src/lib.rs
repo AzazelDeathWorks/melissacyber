@@ -5,6 +5,7 @@
 //! whole harness to external agents (Claude Code, Cursor) as tools.
 
 pub mod client;
+pub mod evidence_queue;
 pub mod host;
 pub mod server;
 

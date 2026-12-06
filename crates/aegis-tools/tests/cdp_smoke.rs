@@ -1,73 +1,70 @@
+use aegis_sandbox::egress::Allowlist;
 use aegis_tools::cdp::Cdp;
 use aegis_tools::{BrowserSteerTool, Tool};
-use aegis_sandbox::egress::Allowlist;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-
-fn chrome_present() -> bool {
-    std::path::Path::new("/home/ubuntu/.local/bin/google-chrome").exists()
+fn chrome() -> String {
+    std::env::var("AEGIS_TEST_CHROME").unwrap_or_else(|_| "chromium".into())
 }
 
-fn lab_up(port: u16) -> bool {
-    use std::net::TcpStream;
-    use std::time::Duration;
-    let addr = format!("127.0.0.1:{port}").parse().unwrap();
-    TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_ok()
-}
-
-fn env_ready() -> bool {
-    if !chrome_present() {
-        eprintln!("skip: no chrome binary (CI runner)");
-        return false;
-    }
-    if !lab_up(8899) {
-        eprintln!("skip: vulnerable lab not on :8899");
-        return false;
-    }
-    true
+async fn page() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut io = BufReader::new(stream);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if io.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let html = "<title>Catalog fixture</title><a href='#catalog'>Catalog</a>";
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",html.len());
+                let _ = io.get_mut().write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (format!("http://{addr}/"), task)
 }
 
 #[tokio::test]
 async fn cdp_steering_smoke() {
-    if !env_ready() {
-        return;
-    }
-    let mut c = Cdp::launch("/home/ubuntu/.local/bin/google-chrome").await.unwrap();
-    c.navigate("http://127.0.0.1:8899/login", 3000).await.unwrap();
-    let (dom, url) = c.snapshot().await.unwrap();
-    assert!(url.contains("8899"));
-    assert!(dom.len() > 10, "dom too small: {}", dom.len());
-    let v = c.eval("document.title || 'untitled'").await.unwrap();
-    assert!(v.is_string());
+    let (url, server) = page().await;
+    let mut c = Cdp::launch(&chrome()).await.unwrap();
+    c.navigate(&url, 3000).await.unwrap();
+    let (dom, observed) = c.snapshot().await.unwrap();
+    assert_eq!(observed, url);
+    assert!(dom.contains("Catalog fixture"));
+    assert_eq!(c.eval("document.title").await.unwrap(), "Catalog fixture");
     let png = c.screenshot().await.unwrap();
-    assert!(png.len() > 1000);
-    c.close().await;
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n") && png.len() > 1000);
+    c.close().await.unwrap();
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
 }
 
 #[tokio::test]
 async fn steer_tool_steps() {
-    if !env_ready() {
-        return;
-    }
+    let (url, server) = page().await;
+    let dir = tempfile::tempdir().unwrap();
     let tool = BrowserSteerTool {
-        allow: Allowlist::new(&["127.0.0.1".to_string()]),
-        chrome_path: "/home/ubuntu/.local/bin/google-chrome".into(),
-        shots_dir: std::path::PathBuf::from("/tmp/aegis-test-shots"),
+        allow: Allowlist::new(&["127.0.0.1".into()]),
+        chrome_path: chrome(),
+        shots_dir: dir.path().to_owned(),
     };
-    let r = tool
-        .call(serde_json::json!({
-            "url": "http://127.0.0.1:8899/",
-            "steps": [
-                {"eval": "document.title || 'x'"},
-                {"click": "a"},
-                {"wait_ms": 300},
-                {"shot": "step1"},
-                {"scroll": 500}
-            ]
-        }))
-        .await
-        .unwrap();
-    let body = r.data;
-    assert_eq!(body["steps"].as_array().unwrap().len(), 5);
-    assert!(body["steps"][3]["saved"].as_bool().unwrap_or(false));
-    assert!(std::path::Path::new("/tmp/aegis-test-shots/step1.png").exists());
+    let result=tool.call(serde_json::json!({"url":url,"steps":[{"eval":"document.title"},{"click":"a"},{"wait_ms":5},{"shot":"step1"},{"scroll":500}]})).await.unwrap().data;
+    assert_eq!(result["steps"].as_array().unwrap().len(), 5);
+    assert_eq!(result["steps"][3]["saved"], true);
+    assert!(dir.path().join("step1.png").is_file());
+    assert_eq!(result["in_scope"], true);
+    dir.close().unwrap();
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
 }

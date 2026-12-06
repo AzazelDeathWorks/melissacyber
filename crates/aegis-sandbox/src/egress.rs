@@ -23,11 +23,17 @@ pub struct Allowlist {
 impl Allowlist {
     pub fn new(entries: &[String]) -> Self {
         Self {
-            hosts: entries.iter().map(|entry| {
-                parse_ipv6_literal(entry)
-                    .map_or_else(|| entry.to_ascii_lowercase(), |ip| ip.to_string())
-            }).collect(),
-            networks: entries.iter().filter_map(|entry| entry.parse().ok()).collect(),
+            hosts: entries
+                .iter()
+                .map(|entry| {
+                    parse_ipv6_literal(entry)
+                        .map_or_else(|| entry.to_ascii_lowercase(), |ip| ip.to_string())
+                })
+                .collect(),
+            networks: entries
+                .iter()
+                .filter_map(|entry| entry.parse().ok())
+                .collect(),
         }
     }
 
@@ -93,10 +99,13 @@ impl Allowlist {
     pub fn allows(&self, host: &str) -> bool {
         let h = Self::normalize(host);
         // An IPv4-mapped IPv6 socket would actually connect over IPv4.
-        if h.parse::<Ipv6Addr>().is_ok_and(|ip| ip.to_ipv4_mapped().is_some()) {
+        if h.parse::<Ipv6Addr>()
+            .is_ok_and(|ip| ip.to_ipv4_mapped().is_some())
+        {
             return false;
         }
-        let literal = parse_ipv6_literal(host).map(IpAddr::V6)
+        let literal = parse_ipv6_literal(host)
+            .map(IpAddr::V6)
             .or_else(|| host.parse().ok());
         if literal.is_some_and(|ip| self.networks.iter().any(|network| network.contains(&ip))) {
             return true;
@@ -104,9 +113,9 @@ impl Allowlist {
         if self.hosts.contains(&h) {
             return true;
         }
-        self.hosts.iter().any(|rule| {
-            rule.starts_with('.') && (h.ends_with(rule) || h == &rule[1..])
-        })
+        self.hosts
+            .iter()
+            .any(|rule| rule.starts_with('.') && (h.ends_with(rule) || h == &rule[1..]))
     }
 }
 
@@ -114,7 +123,8 @@ fn parse_ipv6_literal(host: &str) -> Option<Ipv6Addr> {
     host.strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host)
-        .parse().ok()
+        .parse()
+        .ok()
 }
 
 fn parse_authority(authority: &str, default_port: u16) -> Option<(&str, u16)> {
@@ -184,7 +194,9 @@ async fn handle(mut client: TcpStream, allow: &Allowlist) -> anyhow::Result<()> 
     if method.eq_ignore_ascii_case("CONNECT") {
         // CONNECT host:port HTTP/1.1
         let Some((host, port)) = parse_authority(target, 443) else {
-            client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await?;
+            client
+                .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                .await?;
             return Ok(());
         };
         return tunnel(client, host, port, allow, true).await;
@@ -202,7 +214,9 @@ async fn handle(mut client: TcpStream, allow: &Allowlist) -> anyhow::Result<()> 
         })
         .unwrap_or("");
     let Some((host_only, port)) = parse_authority(host, 80) else {
-        client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await?;
+        client
+            .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            .await?;
         return Ok(());
     };
     if !allow.allows(host_only) {
@@ -227,9 +241,7 @@ async fn tunnel(
 ) -> anyhow::Result<()> {
     if !allow.allows(host) {
         warn!(host, "egress CONNECT DENIED (out of scope)");
-        client
-            .write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n")
-            .await?;
+        client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await?;
         return Ok(());
     }
     let mut upstream = connect_upstream(host, port).await?;

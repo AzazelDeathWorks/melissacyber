@@ -3,6 +3,7 @@
         description = "melissacyber CLI: init/run/copilot/serve/worker/bench/replay/report/pack/arena/watch"
         version.workspace = true
         edition.workspace = true
+rust-version.workspace = true
         license.workspace = true
         authors.workspace = true
         repository.workspace = true
@@ -33,6 +34,14 @@ aegis-knowledge = { path = "../aegis-knowledge" }
 aegis-blue = { path = "../aegis-blue" }
 aegis-pwn = { path = "../aegis-pwn" }
 aegis-evidence = { path = "../aegis-evidence" }
+
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(all(target_os="linux",any(target_arch="x86_64",target_arch="aarch64")))'.dependencies]
+seccompiler = "0.5"
 
 [dev-dependencies]
 tokio = { workspace = true }

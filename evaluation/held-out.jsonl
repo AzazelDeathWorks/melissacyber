@@ -1,0 +1,8 @@
+{"event":{"method":"GET","request_target":"/catalog","status":200,"nosniff":false},"missing-nosniff":true,"catalog":false}
+{"event":{"method":"HEAD","request_target":"/catalog","status":200,"nosniff":false},"missing-nosniff":false,"catalog":false}
+{"event":{"method":"POST","request_target":"/search?q=catalog","status":201,"nosniff":false},"missing-nosniff":false,"catalog":true}
+{"event":{"method":"GET","request_target":"/search?q=catalog","status":200,"nosniff":true},"missing-nosniff":false,"catalog":true}
+{"event":{"method":"GET","request_target":"/search?q=CATALOG","status":404,"nosniff":false},"missing-nosniff":false,"catalog":false}
+{"event":{"method":"GET","request_target":"/search?q=catalogue","status":200,"nosniff":false},"missing-nosniff":true,"catalog":false}
+{"event":{"method":"GET","request_target":"/search?locale=en&q=catalog","status":200,"nosniff":false},"missing-nosniff":true,"catalog":true}
+{"event":{"method":"GET","request_target":"/search?q=%63atalog","status":200,"nosniff":true},"missing-nosniff":false,"catalog":true}

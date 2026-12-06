@@ -11,7 +11,10 @@ pub struct HostBackend;
 impl SandboxBackend for HostBackend {
     async fn provision(&self, _spec: &SandboxSpec) -> anyhow::Result<SandboxHandle> {
         warn!("HOST backend: commands run un-sandboxed — use only against lab targets");
-        Ok(SandboxHandle { id: "host".into(), backend: BackendKind::Docker })
+        Ok(SandboxHandle {
+            id: "host".into(),
+            backend: BackendKind::Docker,
+        })
     }
     async fn exec(&self, _h: &SandboxHandle, cmd: &[&str]) -> anyhow::Result<String> {
         let out = tokio::process::Command::new("sh")
@@ -19,8 +22,10 @@ impl SandboxBackend for HostBackend {
             .arg(cmd.join(" "))
             .output()
             .await?;
-        Ok(String::from_utf8_lossy(&out.stdout).to_string()
-            + &String::from_utf8_lossy(&out.stderr))
+        Ok(
+            String::from_utf8_lossy(&out.stdout).to_string()
+                + &String::from_utf8_lossy(&out.stderr),
+        )
     }
     async fn destroy(&self, _h: SandboxHandle) -> anyhow::Result<()> {
         Ok(())

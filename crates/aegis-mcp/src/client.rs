@@ -22,9 +22,15 @@ use tokio::time::{timeout, Duration};
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_STDOUT_LINE_BYTES: usize = 1024 * 1024;
 
-async fn read_stdout_line(stdout: &mut (impl AsyncBufRead + Unpin), line: &mut Vec<u8>) -> anyhow::Result<()> {
+async fn read_stdout_line(
+    stdout: &mut (impl AsyncBufRead + Unpin),
+    line: &mut Vec<u8>,
+) -> anyhow::Result<()> {
     line.clear();
-    let n = stdout.take(MAX_STDOUT_LINE_BYTES as u64 + 1).read_until(b'\n', line).await?;
+    let n = stdout
+        .take(MAX_STDOUT_LINE_BYTES as u64 + 1)
+        .read_until(b'\n', line)
+        .await?;
     if n > MAX_STDOUT_LINE_BYTES {
         anyhow::bail!("mcp server stdout line exceeds size limit");
     }
@@ -94,7 +100,11 @@ impl McpClient {
         if init.is_null() {
             anyhow::bail!("empty initialize response");
         }
-        timeout(RPC_TIMEOUT, c.notify("notifications/initialized", json!({}))).await??;
+        timeout(
+            RPC_TIMEOUT,
+            c.notify("notifications/initialized", json!({})),
+        )
+        .await??;
         Ok(c)
     }
 
@@ -164,11 +174,8 @@ impl McpClient {
     }
 
     pub async fn call_tool(&mut self, name: &str, arguments: Value) -> anyhow::Result<Value> {
-        self.rpc(
-            "tools/call",
-            json!({"name": name, "arguments": arguments}),
-        )
-        .await
+        self.rpc("tools/call", json!({"name": name, "arguments": arguments}))
+            .await
     }
 }
 
@@ -206,12 +213,14 @@ impl aegis_tools::spec::Tool for McpRemoteTool {
         }
     }
 
-    async fn call(&self, args: Value) -> Result<aegis_tools::spec::ToolOutput, aegis_tools::spec::ToolError> {
+    async fn call(
+        &self,
+        args: Value,
+    ) -> Result<aegis_tools::spec::ToolOutput, aegis_tools::spec::ToolError> {
         let mut c = self.client.lock().await;
-        let r = c
-            .call_tool(&self.remote_name, args)
-            .await
-            .map_err(|e| aegis_tools::spec::ToolError::Net(format!("mcp {}: {e}", self.remote_name)))?;
+        let r = c.call_tool(&self.remote_name, args).await.map_err(|e| {
+            aegis_tools::spec::ToolError::Net(format!("mcp {}: {e}", self.remote_name))
+        })?;
         // MCP results are {content:[{type,text}...]} — flatten text parts
         // for the agent, keep the structured envelope alongside.
         let text = r["content"]
@@ -315,7 +324,10 @@ for line in sys.stdin:
                     std::future::pending::<()>().await;
                 } => unreachable!(),
             }
-        }).await.unwrap().unwrap_err();
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
         assert_eq!(err.to_string(), "mcp server stdout line exceeds size limit");
     }
 }
