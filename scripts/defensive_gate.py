@@ -61,6 +61,7 @@ def gate(out):
               "aegis-mcp","aegis-sandbox","aegis-scope","aegis-tools"]
     check("defensive-tests", cargo+["test","--locked","--offline",*[a for p in packages for a in ("-p",p)]],
           ["cdp_steering_smoke","steer_tool_steps","boolean_truth_table_and_field_boundaries",
+           "patch_verify_retests_validators","patch_verify_transport_failure_is_inconclusive",
            "malformed_rules_do_not_degrade_into_partial_matches",
            "missing_corrupt_inconsistent_and_duplicate_publications_fail_closed",
            "evidence_queue::tests::crash_recovery_rejects_stale_lease_and_persists_ack",
@@ -71,6 +72,11 @@ def gate(out):
            "run_pipeline::worker_tests::worker_refuses_job_without_enforcement",
            "loopback_allow_rules_do_not_authorize_the_other_address_family",
            "redirect::tests::stored_cookie_never_crosses_an_origin_boundary"])
+    check("validator-units",cargo+["test","--locked","--offline","-p","aegis-validate","--lib"],
+          ["validator::tests::generic_replay_needs_retry_without_sending_non_get_requests",
+           "validator::tests::generic_replay_needs_retry_when_marker_is_in_both_responses",
+           "state_diff::tests::content_type_flip_alone_is_not_significant",
+           "state_diff::tests::length_alone_never_significant"])
     check("planner-units",cargo+["test","--locked","--offline","-p","aegis-core","--test","core_unit"],
           ["run_agent_respects_max_turns","run_agent_unknown_tool_does_not_crash"])
     check("untrusted-data",cargo+["test","--locked","--offline","-p","aegis-core","--lib","untrusted_tests"],
